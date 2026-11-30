@@ -1,6 +1,6 @@
+import { getReport } from "../reportRequests";
 import { filterReportingRows } from "../reportingPeriod";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import axios from "axios";
 import {
   Alert,
   Box,
@@ -182,7 +182,11 @@ export default function ServiceLineFinancials({ filters } = {}) {
     if (refresh) setIsRefreshing(true); else setIsLoading(true);
     setError("");
     try {
-      const response = await axios.get(API_URL, { headers: getAuthHeaders() });
+      const response = await getReport(API_URL, { headers: getAuthHeaders(), params: refresh ? { refresh: true } : undefined }, (response) => {
+      setFinancials(response.data || { months: [], service_lines: [], record_counts: {} });
+      setLastRefreshed(new Date(response.data?.updated_at || Date.now()));
+      setIsLoading(false);
+    });
       setFinancials(response.data || { months: [], service_lines: [], record_counts: {} });
       setLastRefreshed(new Date(response.data?.updated_at || Date.now()));
     } catch (requestError) {

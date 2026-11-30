@@ -73,7 +73,8 @@ class NewsletterSnapshotsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["warning"])
 
     async def test_scheduler_retries_failures_and_can_be_cancelled(self):
-        with patch.object(newsletter, "capture_if_due", AsyncMock(side_effect=RuntimeError("unavailable"))) as capture, patch.object(newsletter.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError)) as sleep, patch.object(newsletter.logger, "exception"):
+        from . import report_refresh
+        with patch.object(newsletter, "snapshot_due", return_value=True), patch.object(report_refresh, "submit", AsyncMock(side_effect=RuntimeError("unavailable"))) as capture, patch.object(newsletter.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError)) as sleep, patch.object(newsletter.logger, "exception"):
             with self.assertRaises(asyncio.CancelledError):
                 await newsletter.run_snapshot_scheduler()
         capture.assert_awaited_once()

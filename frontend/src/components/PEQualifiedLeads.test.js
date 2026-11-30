@@ -79,6 +79,7 @@ test("revisiting leads uses cached data and Refresh leads requests fresh data", 
     const refresh = Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "Refresh leads");
     await act(async () => refresh.click());
     expect(axios.get).toHaveBeenCalledTimes(2);
+    expect(axios.get.mock.calls.at(-1)[1].params.refresh).toBe(true);
     await act(async () => root.render(<PEQualifiedLeads filters={{ year: "2026" }} />));
     expect(axios.get).toHaveBeenCalledTimes(3);
     expect(axios.get).toHaveBeenLastCalledWith("http://localhost:8000/pe-qualified-leads", expect.objectContaining({
@@ -88,4 +89,25 @@ test("revisiting leads uses cached data and Refresh leads requests fresh data", 
     await act(async () => root.unmount());
     container.remove();
   }
+});
+
+
+test("failed manual refresh preserves saved leads but a failed different-period request does not relabel them", async () => {
+  axios.get.mockResolvedValueOnce({ data: { data: leads, total_count: 3, rollups: [], yearly_rollups: [] } });
+  const container = document.createElement("div"); document.body.appendChild(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<PEQualifiedLeads filters={{ year: "2026" }} />));
+    expect(container.textContent).toContain("Zeta Manufacturing");
+    axios.get.mockRejectedValueOnce(new Error("synthetic outage"));
+    const refresh = [...container.querySelectorAll("button")].find((button) => button.textContent === "Refresh leads");
+    await act(async () => refresh.click());
+    expect(container.textContent).toContain("Request failed");
+    expect(container.textContent).toContain("Zeta Manufacturing");
+    axios.get.mockRejectedValueOnce(new Error("synthetic missing saved period"));
+    await act(async () => root.render(<PEQualifiedLeads filters={{ year: "2025" }} />));
+    expect(container.textContent).toContain("Request failed");
+    expect(container.textContent).not.toContain("Zeta Manufacturing");
+    expect(axios.get.mock.calls.at(-1)[1].params.refresh).toBeUndefined();
+  } finally { await act(async () => root.unmount()); container.remove(); }
 });

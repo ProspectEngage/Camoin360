@@ -15,6 +15,7 @@ from ..database import get_database_connection
 from .reporting_period import matches_reporting_date
 from .auth import get_access_token
 from .metrics import increment_processed, log_update
+from ..background_processing import background_config, saved_report_or_none
 from .account_enrichment_history import (
     note_account, note_confirmed_fields, note_phase, note_uncertain_write,
 )
@@ -331,11 +332,12 @@ def _prepare_data_quality_cache_row(account: dict, synced_at: str) -> dict:
     return row
 
 
-async def _fetch_accounts_data_quality_from_dynamics(limit: int | None = None):
+async def _fetch_accounts_data_quality_from_dynamics(limit: int | None = None, *, force_refresh=False):
     account_limit = max(1, limit) if limit is not None else None
     now = time.time()
     if (
-        _DATA_QUALITY_CACHE["data"] is not None
+        not force_refresh
+        and _DATA_QUALITY_CACHE["data"] is not None
         and _DATA_QUALITY_CACHE["expires_at"] > now
         and (
             _DATA_QUALITY_CACHE["limit"] is None
@@ -425,7 +427,7 @@ def _is_data_quality_cache_stale(sync_status: dict) -> bool:
     return (datetime.now(timezone.utc) - completed_time).total_seconds() > DATA_QUALITY_SYNC_STALE_SECONDS
 
 
-async def refresh_accounts_data_quality_cache(limit: int | None = None) -> dict:
+async def refresh_accounts_data_quality_cache(limit: int | None = None, *, force_refresh=False) -> dict:
     started_at = datetime.now(timezone.utc).isoformat()
     with get_database_connection() as connection:
         connection.execute(
@@ -440,7 +442,7 @@ async def refresh_accounts_data_quality_cache(limit: int | None = None) -> dict:
         )
 
     try:
-        accounts = await _fetch_accounts_data_quality_from_dynamics(limit)
+        accounts = await _fetch_accounts_data_quality_from_dynamics(limit, **({"force_refresh": True} if force_refresh else {}))
         synced_at = datetime.now(timezone.utc).isoformat()
         prepared_rows = [_prepare_data_quality_cache_row(account, synced_at) for account in accounts if account.get("accountid")]
 
@@ -935,7 +937,13 @@ async def get_accounts_data_quality(limit: int | None = None):
 
 
 def get_cached_accounts_data_quality():
-    return _DATA_QUALITY_CACHE["data"] or []
+    if _DATA_QUALITY_CACHE['data'] is not None:
+        return _DATA_QUALITY_CACHE['data']
+    # Isolated executors cannot populate a web process's memory cache. Preserve
+    # the legacy summary's 1,000-row sample using the saved mirror, never a fetch.
+    with get_database_connection() as connection:
+        rows = connection.execute('SELECT * FROM account_data_quality_cache ORDER BY accountid LIMIT 1000').fetchall()
+    return [dict(row) for row in rows]
 
 
 def invalidate_account_read_caches():
@@ -947,6 +955,8 @@ def invalidate_account_read_caches():
 
 
 def start_data_quality_refresh():
+    if not background_config().auto_cache_refresh:
+        return
     global _DATA_QUALITY_REFRESH_TASK
 
     if _DATA_QUALITY_REFRESH_TASK and not _DATA_QUALITY_REFRESH_TASK.done():
@@ -2392,9 +2402,12 @@ async def get_marketing_list_conversion_analysis(
     }
 
 
-async def get_account_sector_counts():
+async def get_account_sector_counts(*, force_refresh=False):
+    saved = saved_report_or_none(_SUMMARY_CACHE["data"], manual=force_refresh)
+    if saved is not None:
+        return saved
     now = time.time()
-    if _SUMMARY_CACHE["data"] is not None and _SUMMARY_CACHE["expires_at"] > now:
+    if not force_refresh and _SUMMARY_CACHE["data"] is not None and _SUMMARY_CACHE["expires_at"] > now:
         return _SUMMARY_CACHE["data"]
 
     from .account_sector_summary import load_sector_summary
@@ -2495,7 +2508,8 @@ def _run_ga4_total_site_traffic_report(window: dict[str, object]):
         date_ranges=[DateRange(start_date=start_date, end_date="today")],
         limit=100000,
     )
-    return client.run_report(request)
+    from ..refresh_limits import sdk_request_options
+    return client.run_report(request, **sdk_request_options())
 
 
 async def _fetch_ga4_total_site_traffic(window: dict[str, object]) -> dict[str, int]:
@@ -2521,11 +2535,11 @@ def _build_ga4_total_site_traffic_counts(window: dict[str, object], response) ->
     return counts_by_bucket
 
 
-async def _load_website_visit_metrics_from_dynamics(range_key: str = "since_2022"):
+async def _load_website_visit_metrics_from_dynamics(range_key: str = "since_2022", *, force_refresh=False):
     now = time.time()
     cache_key = range_key if range_key in MARKETING_RANGE_OPTIONS else "last_year"
     cached_data = _MARKETING_METRICS_CACHE["data"] or {}
-    if cache_key in cached_data and _MARKETING_METRICS_CACHE["expires_at"] > now:
+    if not force_refresh and cache_key in cached_data and _MARKETING_METRICS_CACHE["expires_at"] > now:
         return cached_data[cache_key]
 
     token = await get_access_token()
@@ -2580,6 +2594,10 @@ async def _load_website_visit_metrics_from_dynamics(range_key: str = "since_2022
                     "target_total": 0,
                     "landing_pages": [],
                 }
+
+    if warnings:
+        # A partial provider outage is not a new zero observation. Keep both caches intact.
+        raise RuntimeError("Website metrics refresh incomplete; previous saved data preserved.")
 
     visit_buckets = [
         {
@@ -2676,7 +2694,7 @@ def _get_marketing_metrics_cache_row(range_key: str) -> dict | None:
     return dict(row) if row else None
 
 
-async def refresh_website_visit_metrics_cache(range_key: str = "since_2022") -> dict:
+async def refresh_website_visit_metrics_cache(range_key: str = "since_2022", *, force_refresh=False) -> dict:
     normalized_range = _normalize_marketing_metrics_range(range_key)
     started_at = datetime.now(timezone.utc).isoformat()
     with get_database_connection() as connection:
@@ -2696,7 +2714,7 @@ async def refresh_website_visit_metrics_cache(range_key: str = "since_2022") -> 
         )
 
     try:
-        payload = await _load_website_visit_metrics_from_dynamics(normalized_range)
+        payload = await _load_website_visit_metrics_from_dynamics(normalized_range, **({"force_refresh": True} if force_refresh else {}))
         completed_at = datetime.now(timezone.utc).isoformat()
         with get_database_connection() as connection:
             connection.execute(
@@ -2752,9 +2770,12 @@ def get_website_visit_metrics(range_key: str = "since_2022") -> dict:
     }
 
 
-async def get_project_creation_metrics():
+async def get_project_creation_metrics(*, force_refresh=False):
+    saved = saved_report_or_none(_PROJECT_METRICS_CACHE["data"], manual=force_refresh)
+    if saved is not None:
+        return saved
     now = time.time()
-    if _PROJECT_METRICS_CACHE["data"] is not None and _PROJECT_METRICS_CACHE["expires_at"] > now:
+    if not force_refresh and _PROJECT_METRICS_CACHE["data"] is not None and _PROJECT_METRICS_CACHE["expires_at"] > now:
         return _PROJECT_METRICS_CACHE["data"]
 
     token = await get_access_token()
@@ -2847,9 +2868,12 @@ async def get_project_creation_metrics():
     return result
 
 
-async def get_rfp_success_rate_metrics():
+async def get_rfp_success_rate_metrics(*, force_refresh=False):
+    saved = saved_report_or_none(_RFP_SUCCESS_RATE_CACHE["data"], manual=force_refresh)
+    if saved is not None:
+        return saved
     now = time.time()
-    if _RFP_SUCCESS_RATE_CACHE["data"] is not None and _RFP_SUCCESS_RATE_CACHE["expires_at"] > now:
+    if not force_refresh and _RFP_SUCCESS_RATE_CACHE["data"] is not None and _RFP_SUCCESS_RATE_CACHE["expires_at"] > now:
         return _RFP_SUCCESS_RATE_CACHE["data"]
 
     token = await get_access_token()
@@ -2927,9 +2951,12 @@ async def get_rfp_success_rate_metrics():
     return result
 
 
-async def get_service_line_financial_metrics():
+async def get_service_line_financial_metrics(*, force_refresh=False):
+    saved = saved_report_or_none(_SERVICE_LINE_FINANCIALS_CACHE["data"], manual=force_refresh)
+    if saved is not None:
+        return saved
     now = time.time()
-    if _SERVICE_LINE_FINANCIALS_CACHE["data"] is not None and _SERVICE_LINE_FINANCIALS_CACHE["expires_at"] > now:
+    if not force_refresh and _SERVICE_LINE_FINANCIALS_CACHE["data"] is not None and _SERVICE_LINE_FINANCIALS_CACHE["expires_at"] > now:
         return _SERVICE_LINE_FINANCIALS_CACHE["data"]
 
     token = await get_access_token()
@@ -3004,9 +3031,12 @@ async def get_service_line_financial_metrics():
     return result
 
 
-async def get_sales_outlook_metrics():
+async def get_sales_outlook_metrics(*, force_refresh=False):
+    saved = saved_report_or_none(_SALES_OUTLOOK_CACHE["data"], manual=force_refresh)
+    if saved is not None:
+        return saved
     now = time.time()
-    if _SALES_OUTLOOK_CACHE["data"] is not None and _SALES_OUTLOOK_CACHE["expires_at"] > now:
+    if not force_refresh and _SALES_OUTLOOK_CACHE["data"] is not None and _SALES_OUTLOOK_CACHE["expires_at"] > now:
         return _SALES_OUTLOOK_CACHE["data"]
 
     token = await get_access_token()
@@ -3094,7 +3124,10 @@ async def get_sales_outlook_metrics():
     return result
 
 
-async def get_sales_outlook_rfp_metrics():
+async def get_sales_outlook_rfp_metrics(*, force_refresh=False):
+    saved = saved_report_or_none(_SALES_OUTLOOK_RFP_CACHE["data"], manual=force_refresh)
+    if saved is not None:
+        return saved
     """Return proposal and signed-contract trends from live Dynamics opportunities.
 
     Date Proposed identifies RFP opportunities. Won opportunities without a Date
@@ -3102,7 +3135,7 @@ async def get_sales_outlook_rfp_metrics():
     the opportunity's Actual Close Date.
     """
     now = time.time()
-    if _SALES_OUTLOOK_RFP_CACHE["data"] is not None and _SALES_OUTLOOK_RFP_CACHE["expires_at"] > now:
+    if not force_refresh and _SALES_OUTLOOK_RFP_CACHE["data"] is not None and _SALES_OUTLOOK_RFP_CACHE["expires_at"] > now:
         return _SALES_OUTLOOK_RFP_CACHE["data"]
 
     token = await get_access_token()
@@ -3181,10 +3214,13 @@ async def get_sales_outlook_rfp_metrics():
     return result
 
 
-async def get_contract_backlog_metrics():
+async def get_contract_backlog_metrics(*, force_refresh=False):
+    saved = saved_report_or_none(_CONTRACT_BACKLOG_CACHE["data"], manual=force_refresh)
+    if saved is not None:
+        return saved
     """Return monthly totals for the actual financial fields stored on Dynamics projects."""
     now = time.time()
-    if _CONTRACT_BACKLOG_CACHE["data"] is not None and _CONTRACT_BACKLOG_CACHE["expires_at"] > now:
+    if not force_refresh and _CONTRACT_BACKLOG_CACHE["data"] is not None and _CONTRACT_BACKLOG_CACHE["expires_at"] > now:
         return _CONTRACT_BACKLOG_CACHE["data"]
 
     token = await get_access_token()
@@ -3347,7 +3383,14 @@ def _build_pe_lead_yearly_rollups(rows: list[dict]) -> list[dict]:
     ]
 
 
-async def get_pe_qualified_leads(year: int | None = None, month: int | None = None, limit: int = PE_QUALIFIED_LEAD_DEFAULT_LIMIT, reporting_filters=None):
+_PE_QUALIFIED_REPORT_CACHE = {}
+
+
+async def get_pe_qualified_leads(year: int | None = None, month: int | None = None, limit: int = PE_QUALIFIED_LEAD_DEFAULT_LIMIT, reporting_filters=None, *, force_refresh=False):
+    key = (year, month, limit, json.dumps(reporting_filters or {}, sort_keys=True, default=str))
+    saved = saved_report_or_none(_PE_QUALIFIED_REPORT_CACHE.get(key), manual=force_refresh)
+    if saved is not None:
+        return saved
     token = await get_access_token()
     if year:
         start_date, end_date = _month_date_window(year, month)
@@ -3398,7 +3441,7 @@ async def get_pe_qualified_leads(year: int | None = None, month: int | None = No
 
             next_url = payload.get("@odata.nextLink")
 
-    return {
+    result = {
         "count": min(len(rows), limit),
         "total_count": len(rows),
         "data": rows[:limit],
@@ -3411,6 +3454,11 @@ async def get_pe_qualified_leads(year: int | None = None, month: int | None = No
         "year": year,
         "month": month if year else None,
     }
+
+    _PE_QUALIFIED_REPORT_CACHE[key] = result
+    if len(_PE_QUALIFIED_REPORT_CACHE) > 64:
+        _PE_QUALIFIED_REPORT_CACHE.pop(next(iter(_PE_QUALIFIED_REPORT_CACHE)))
+    return result
 
 
 async def _fetch_project_financial_rows(
@@ -4208,6 +4256,10 @@ async def _mark_enrichment_attempted(account_id: str, updates: dict[str, object]
 
 async def enrich_one_account(account_id: str) -> dict[str, object]:
     """Enrich one Account for the Power Automate trigger without overwriting data."""
+    if not background_config().automatic_enrichment:
+        return {"account_id": account_id, "account_name": None, "status": "disabled",
+                "reason_code": "automatic_enrichment_disabled", "skipped_reason": "Automatic enrichment is disabled.",
+                "fields_updated": [], "retryable": False}
     try:
         account = await get_account(account_id, ENRICHMENT_ACCOUNT_FIELDS)
     except Exception as exc:

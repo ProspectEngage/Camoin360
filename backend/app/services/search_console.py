@@ -39,15 +39,39 @@ def _build_search_console_service():
     credentials = service_account.Credentials.from_service_account_file(
         str(credentials_path), scopes=[SEARCH_CONSOLE_SCOPE]
     )
-    return build("searchconsole", "v1", credentials=credentials, cache_discovery=False)
+    from ..refresh_limits import current_budget
+    budget = current_budget()
+    options = {}
+    if budget:
+        import httplib2
+        from google_auth_httplib2 import AuthorizedHttp
+        budget.consume()
+        options['http'] = AuthorizedHttp(credentials, http=httplib2.Http(timeout=budget.request_timeout()))
+    else:
+        options['credentials'] = credentials
+    return build("searchconsole", "v1", cache_discovery=False, **options)
 
 
 def _execute_search_analytics_query(service, body: dict) -> dict:
-    return (
-        service.searchanalytics()
-        .query(siteUrl=SEARCH_CONSOLE_SITE_URL, body=body)
-        .execute()
-    )
+    from ..refresh_limits import current_budget
+    budget = current_budget()
+    if budget:
+        budget.consume()
+    # httplib2's socket timeout does not bound an entire blocking response.
+    # A watchdog is safe here only in the isolated report execution process.
+    timer = None
+    if budget and budget.owner:
+        import threading
+        timer = threading.Timer(budget.request_timeout(), lambda: os._exit(124))
+        timer.daemon = True
+        timer.start()
+    try:
+        return (service.searchanalytics()
+                .query(siteUrl=SEARCH_CONSOLE_SITE_URL, body=body)
+                .execute(**({"num_retries": 0} if budget else {})))
+    finally:
+        if timer:
+            timer.cancel()
 
 
 def _discover_available_date_range(service, today: date) -> tuple[date, date] | None:

@@ -1,6 +1,6 @@
+import { getReport } from "../reportRequests";
 import { filterReportingRows } from "../reportingPeriod";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import axios from "axios";
 import {
   Alert,
   Box,
@@ -33,7 +33,7 @@ import { API_BASE_URL, getApiErrorMessage, getAuthHeaders, getCurrentUser, handl
 import { getQuickBooksConnectUrl } from "../quickbooksApi";
 
 const API_URL = `${API_BASE_URL}/company-financials`;
-const REQUEST_TIMEOUT_MS = 60 * 1000;
+const REQUEST_TIMEOUT_MS = 15 * 1000;
 
 const tooltipStyle = {
   contentStyle: {
@@ -183,11 +183,18 @@ export default function CompanyFinancials({ filters } = {}) {
     setError("");
 
     try {
-      const response = await axios.get(API_URL, {
+      const response = await getReport(API_URL, {
         headers: getAuthHeaders(),
         params: refresh ? { refresh: true } : undefined,
         timeout: REQUEST_TIMEOUT_MS,
-      });
+      }, (response) => {
+      if (!isMountedRef.current) return;
+
+      setMonthlyFinancials(response.data?.rows || []);
+      setUpdatedAt(response.data?.updated_at || "");
+      setSource(response.data?.source || "QuickBooks Online sandbox");
+      setIsLoading(false);
+    });
 
       if (!isMountedRef.current) return;
 
@@ -197,7 +204,7 @@ export default function CompanyFinancials({ filters } = {}) {
     } catch (requestError) {
       if (!isMountedRef.current || handleUnauthorized(requestError)) return;
 
-      if (requestError.response?.status === 409) {
+      if (requestError.response?.status === 409 && !requestError.response?.data?.detail?.includes("saved report")) {
         setError(canManageQuickBooks
           ? "Connect QuickBooks to load company financials. After authorizing with Intuit, you’ll return to Camoin 360."
           : "A Camoin 360 administrator needs to connect QuickBooks to load company financials.");

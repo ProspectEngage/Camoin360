@@ -1,9 +1,10 @@
 from datetime import datetime
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
 from .auth import require_user
 from ..services.dynamics import get_cached_accounts_data_quality, start_data_quality_refresh
+from ..services.report_refresh import bounded_read
 from ..services.metrics import load_metrics
 from ..services.usage import load_usage, WEEKLY_LIMIT
 
@@ -445,14 +446,23 @@ def build_audit_history(metrics, updates_log):
 
 
 @router.get("/metrics")
-async def get_metrics(_user=Depends(require_user)):
+@bounded_read
+async def get_metrics(_user=Depends(require_user), request: Request = None):
     usage = load_usage()
     metrics = load_metrics()
     updates_log = metrics.get("updates_log", [])
     recent_activity = build_recent_activity(updates_log)
     cached_accounts = get_cached_accounts_data_quality()
     data_quality_pipeline = build_data_quality_pipeline(cached_accounts)
-    start_data_quality_refresh()
+    # Preserve the enabled legacy refresh's 1,000-row scope, with no detached
+    # unowned loader and no overlap with a full mirror replacement.
+    from ..background_processing import background_config
+    refresh_state=None
+    if (isinstance(_user,dict) and background_config().auto_cache_refresh and
+            not (request is not None and request.headers.get('x-report-saved-only')=='true')):
+        from ..services.report_refresh import submit, public_state
+        row,_=await submit('legacy_metrics',{},_user)
+        refresh_state=public_state(row)
 
     credits_used = usage.get("credits_used", 0)
     remaining_credits = max(WEEKLY_LIMIT - credits_used, 0)
@@ -460,6 +470,7 @@ async def get_metrics(_user=Depends(require_user)):
     outcome_breakdown = build_outcome_breakdown(recent_activity)
 
     return {
+        **({'refresh':refresh_state,'has_saved_data':True} if refresh_state is not None else {}),
         "credits_used": credits_used,
         "weekly_limit": WEEKLY_LIMIT,
         "remaining_credits": remaining_credits,

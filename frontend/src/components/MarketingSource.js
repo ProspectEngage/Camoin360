@@ -1,5 +1,6 @@
+import { getReport } from "../reportRequests";
+import { useBackgroundProcessing } from "../backgroundProcessing";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import axios from "axios";
 import {
   Alert,
   Box,
@@ -106,6 +107,7 @@ export function buildMarketingSourceCharts(rows, filters = {}) {
 }
 
 export default function MarketingSource() {
+  const { frontend_polling_enabled: pollingEnabled } = useBackgroundProcessing();
   const mountedRef = useRef(true);
   const [metrics, setMetrics] = useState({ source_months: [], updated_at: "" });
   const [sync, setSync] = useState(null);
@@ -121,10 +123,18 @@ export default function MarketingSource() {
     setRefreshing(refresh || silent);
     setError("");
     try {
-      const response = await axios.get(API_URL, {
+      const response = await getReport(API_URL, {
         headers: getAuthHeaders(),
         params: { refresh },
+      }, (response) => {
+      if (!mountedRef.current) return;
+      setMetrics({
+        source_months: (response.data?.source_months || []).filter((row) => row.year >= 2024),
+        updated_at: response.data?.updated_at || "",
       });
+      setSync(response.data?.sync || null);
+      setLoading(false);
+    });
       if (!mountedRef.current) return;
       setMetrics({
         source_months: (response.data?.source_months || []).filter((row) => row.year >= 2024),
@@ -149,10 +159,10 @@ export default function MarketingSource() {
   }, [fetchMetrics]);
 
   useEffect(() => {
-    if (sync?.status !== "syncing") return undefined;
+    if (!pollingEnabled || sync?.managed_refresh || sync?.status !== "syncing") return undefined;
     const timer = window.setTimeout(() => fetchMetrics({ silent: true }), 5000);
     return () => window.clearTimeout(timer);
-  }, [fetchMetrics, sync]);
+  }, [fetchMetrics, sync, pollingEnabled]);
 
   const serviceLines = useMemo(() => {
     const values = new Map();

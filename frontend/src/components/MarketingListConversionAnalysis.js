@@ -1,3 +1,4 @@
+import { useBackgroundProcessing } from "../backgroundProcessing";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import {
@@ -83,6 +84,7 @@ function KpiCard({ label, value, helper }) {
 }
 
 export default function MarketingListConversionAnalysis() {
+  const { frontend_polling_enabled: pollingEnabled } = useBackgroundProcessing();
   const isMountedRef = useRef(true);
   const [analysis, setAnalysis] = useState({
     campaign_type_rollups: [],
@@ -157,7 +159,7 @@ export default function MarketingListConversionAnalysis() {
     [exclusionKeywords]
   );
 
-  const fetchAnalysis = useCallback(async ({ silent = false } = {}) => {
+  const fetchAnalysis = useCallback(async ({ silent = false, refresh = false } = {}) => {
     if (!isMountedRef.current) return;
 
     if (silent) {
@@ -171,6 +173,7 @@ export default function MarketingListConversionAnalysis() {
       const response = await axios.get(API_URL, {
         headers: getAuthHeaders(),
         params: {
+          refresh,
           limit: 100,
           years: selectedYears.length ? selectedYears : DEFAULT_YEARS,
           match_mode: matchMode,
@@ -220,15 +223,15 @@ export default function MarketingListConversionAnalysis() {
     isMountedRef.current = true;
     fetchAnalysis();
 
-    const intervalId = setInterval(() => {
+    const intervalId = pollingEnabled ? setInterval(() => {
       fetchAnalysis({ silent: true });
-    }, REFRESH_INTERVAL_MS);
+    }, REFRESH_INTERVAL_MS) : null;
 
     return () => {
       isMountedRef.current = false;
       clearInterval(intervalId);
     };
-  }, [fetchAnalysis]);
+  }, [fetchAnalysis, pollingEnabled]);
 
   const topClients = useMemo(() => analysis.client_rollups.slice(0, 8), [analysis.client_rollups]);
   const yearComparisonRows = useMemo(() => {
@@ -304,7 +307,7 @@ export default function MarketingListConversionAnalysis() {
           </Button>
           <Button
             disabled={isRefreshing}
-            onClick={() => fetchAnalysis({ silent: true })}
+            onClick={() => fetchAnalysis({ silent: true, refresh: true })}
             size="small"
             variant="outlined"
             sx={{ borderRadius: 1, fontSize: "0.75rem", fontWeight: 700 }}

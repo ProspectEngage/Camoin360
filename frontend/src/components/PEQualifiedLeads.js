@@ -113,13 +113,14 @@ export default function PEQualifiedLeads({ filters } = {}) {
     const requestId = ++latestRequestIdRef.current;
     setIsLoading(true);
     setError("");
+    const force = forceNextRequestRef.current;
+    forceNextRequestRef.current = false;
 
     try {
       const params = reportingParams(filters);
       params.limit = 5000;
 
-      const force = forceNextRequestRef.current;
-      forceNextRequestRef.current = false;
+      if (force) params.refresh = true;
       const response = await getCached(API_URL, {
         force,
         headers: getAuthHeaders(),
@@ -142,10 +143,13 @@ export default function PEQualifiedLeads({ filters } = {}) {
       if (!isMountedRef.current || requestId !== latestRequestIdRef.current) return;
 
       setError(getApiErrorMessage(fetchError, "Unable to load ProspectEngage qualified leads."));
-      setLeads([]);
-      setTotalCount(0);
-      setRollups([]);
-      setYearlyRollups([]);
+      // Preserve same-scope manual refresh data, never relabel an old period as a new one.
+      if (!force) {
+        setLeads([]);
+        setTotalCount(0);
+        setRollups([]);
+        setYearlyRollups([]);
+      }
     } finally {
       if (!isMountedRef.current || requestId !== latestRequestIdRef.current) return;
 

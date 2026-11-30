@@ -1,4 +1,4 @@
-import axios from "axios";
+import { getReport } from "./reportRequests";
 
 const responseCache = new Map();
 const inFlightRequests = new Map();
@@ -17,6 +17,7 @@ export async function getCached(
     params,
     timeout = DEFAULT_TIMEOUT_MS,
     ttl = DEFAULT_TTL_MS,
+    onSnapshot,
   } = {},
 ) {
   const cacheKey = getCacheKey(url, params);
@@ -30,8 +31,7 @@ export async function getCached(
     return inFlightRequests.get(cacheKey);
   }
 
-  const request = axios
-    .get(url, { headers, params, timeout })
+  const request = getReport(url, { headers, params, timeout }, onSnapshot)
     .then((response) => {
       responseCache.set(cacheKey, {
         expiresAt: Date.now() + ttl,

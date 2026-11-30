@@ -396,3 +396,47 @@ class WorkerRefreshTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await worker.run_worker(stop=stop, config=self.config, install_signals=False), 0)
         self.assertEqual(calls, 2)
         self.assertEqual(waits.call_args.kwargs["timeout"], 60)
+
+    async def test_optimized_cadences_use_persisted_due_state(self):
+        with patch.dict(os.environ, {"BACKGROUND_PROCESSING_PROFILE": "optimized"}):
+            self.config = replace(service.MaintenanceConfig.from_env(), page_size=2)
+            self.worker_config = worker.WorkerConfig.from_env()
+            await self.cycle()
+            plan = worker.read_due_plan(NOW + timedelta(seconds=899), self.config, self.worker_config)
+            self.assertFalse(any(plan[key] for key in ("discovery", "total", "counts", "data_health")))
+            self.assertTrue(worker.read_due_plan(NOW + timedelta(seconds=900), self.config, self.worker_config)["discovery"])
+            self.assertTrue(worker.read_due_plan(NOW + timedelta(seconds=3600), self.config, self.worker_config)["counts"])
+            plan = worker.read_due_plan(NOW + timedelta(seconds=86399), self.config, self.worker_config)
+            self.assertFalse(plan["total"])
+            self.assertFalse(plan["data_health"])
+            plan = worker.read_due_plan(NOW + timedelta(seconds=86400), self.config, self.worker_config)
+            self.assertTrue(plan["total"])
+            self.assertTrue(plan["data_health"])
+            today = NOW.astimezone(service.REPORTING_ZONE).date()
+            cached = service._db(service._daily_rows, today - timedelta(days=13), today)
+            self.assertEqual(len(service.creation_days_due(cached, today, NOW + timedelta(seconds=86399), 14,
+                self.config, reconcile_days=2, reconcile_before=NOW - timedelta(seconds=1))), 1)
+            self.assertEqual(len(service.creation_days_due(cached, today, NOW + timedelta(seconds=86400), 14,
+                self.config, reconcile_days=2, reconcile_before=NOW)), 3)
+
+    async def test_testing_pause_preserves_pending_cursor_and_optimized_resume(self):
+        self.config = replace(self.config, max_discovery_pages=1)
+        cursor = self.link()
+        self.discovery_pages = [{"value": [self.account("a")], "@odata.nextLink": cursor}, {"value": [self.account("b")]}]
+        self.assertEqual((await self.cycle())["tasks"]["discovery"], "incomplete")
+        before = self.rows("maintenance_sync_state")
+        requests = self.client.get.await_count
+        with patch.dict(os.environ, {"BACKGROUND_PROCESSING_PROFILE": "testing", "BACKGROUND_PROCESSING_ENABLED": "false"}):
+            self.assertEqual((await self.cycle())["status"], "disabled")
+            self.assertEqual(await worker.run_worker(once=True, install_signals=False), 0)
+        self.assertEqual(before, self.rows("maintenance_sync_state"))
+        self.assertEqual(self.client.get.await_count, requests)
+        with patch.dict(os.environ, {"BACKGROUND_PROCESSING_PROFILE": "optimized", "BACKGROUND_PROCESSING_ENABLED": "true"}):
+            self.config = replace(service.MaintenanceConfig.from_env(), page_size=2, max_discovery_pages=1)
+            self.worker_config = worker.WorkerConfig.from_env()
+            # An incomplete interval resumes immediately, even though the new cadence is longer.
+            await self.cycle(now=NOW + timedelta(seconds=60))
+        self.assertEqual(self.client.get.await_args.args[0], cursor)
+        self.assertEqual({row["dynamics_account_id"] for row in self.rows("maintenance_account_observations")}, {"a", "b"})
+        state = next(row for row in self.rows("maintenance_sync_state") if row["sync_key"] == "discovery")
+        self.assertEqual(state["watermark"], NOW)

@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from ..background_processing import background_config
 from ..database import get_database_connection, initialize_database
 from .auth import get_access_token
 
@@ -87,6 +88,15 @@ async def capture_if_due(now=None):
     return True
 
 
+def snapshot_due(now=None):
+    """Read-only check: avoid spawning a refresh before/after the weekly capture."""
+    now = now or datetime.now(timezone.utc)
+    scheduled = weekly_snapshot_at(now)
+    return now >= scheduled and not any(
+        datetime.fromisoformat(row['captured_at']) >= scheduled for row in read_snapshots()
+    )
+
+
 def monthly_snapshots(rows):
     """Use the latest observation in each Eastern calendar month, never a sum."""
     latest_by_month = {}
@@ -99,36 +109,55 @@ def monthly_snapshots(rows):
     return [latest_by_month[month] for month in sorted(latest_by_month)]
 
 
-async def get_newsletter_metrics():
+async def get_newsletter_metrics(*, manual=False):
     warning = ""
     try:
-        await capture_if_due()
+        if manual or (background_config().newsletter_scheduler and background_config().auto_cache_refresh):
+            await capture_if_due()
     except Exception:
         logger.exception("Newsletter subscriber snapshot failed")
         warning = "The latest newsletter count could not be retrieved from Dynamics. Saved snapshots are shown; the next automatic check will retry."
+    if not manual and not (background_config().newsletter_scheduler and background_config().auto_cache_refresh):
+        warning = "Automatic newsletter updates are disabled. Showing saved observations; select Refresh to check for a due observation."
     rows = await asyncio.to_thread(read_snapshots)
     return {
         "segment_name": SEGMENT_NAME,
         "snapshots": monthly_snapshots(rows),
-        "next_snapshot_at": next_snapshot_at(datetime.now(timezone.utc)).isoformat(),
+        "next_snapshot_at": next_snapshot_at(datetime.now(timezone.utc)).isoformat() if background_config().newsletter_scheduler else None,
+        "automatic_updates_enabled": background_config().newsletter_scheduler,
         "warning": warning,
     }
 
 
 async def run_snapshot_scheduler():
-    """Start immediately, retry failures hourly, and wake at the next Monday at 9 a.m. Eastern."""
-    while True:
+    """Submit finite owned weekly captures. There is no provider work in the web timer."""
+    from .report_refresh import submit
+    user={'organization_id':int(os.getenv('CAMOIN360_ORGANIZATION_ID','1')), 'role':'admin','modules':[]}
+    while background_config().newsletter_scheduler:
         try:
-            await capture_if_due()
+            if await asyncio.to_thread(snapshot_due):
+                await submit('newsletter',{},user,scheduled=True)
         except Exception:
-            logger.exception("Scheduled newsletter subscriber snapshot failed; will retry")
-        now = datetime.now(timezone.utc)
-        seconds_until_next_week = (next_snapshot_at(now).astimezone(timezone.utc) - now).total_seconds()
-        await asyncio.sleep(max(1, min(3600, seconds_until_next_week)))
+            logger.warning('Scheduled newsletter refresh unavailable; saved observations retained')
+        now=datetime.now(timezone.utc)
+        seconds=(next_snapshot_at(now).astimezone(timezone.utc)-now).total_seconds()
+        await asyncio.sleep(max(1,min(3600,seconds)))
 
 
 if __name__ == "__main__":
     # Also usable as an independent Render cron job if the web service sleeps.
+    import argparse
+    parser = argparse.ArgumentParser(description="Capture a due newsletter observation.")
+    parser.add_argument("--manual", action="store_true", help="Explicit operator capture when automatic scheduling is disabled")
+    args = parser.parse_args()
+    if not args.manual and not background_config().newsletter_scheduler:
+        print("Automatic newsletter capture is disabled.")
+        raise SystemExit(0)
     initialize_database()
-    captured = asyncio.run(capture_if_due())
-    print("Newsletter snapshot saved." if captured else "No newsletter snapshot is due for this week.")
+    async def run():
+        from .report_refresh import submit, _TASKS
+        user={'organization_id':int(os.getenv('CAMOIN360_ORGANIZATION_ID','1')),'role':'admin','modules':[]}
+        await submit('newsletter',{},user,manual=args.manual,scheduled=not args.manual)
+        if _TASKS: await asyncio.gather(*list(_TASKS))
+    asyncio.run(run())
+    print('Newsletter refresh finished; inspect saved observations/status for outcome.')

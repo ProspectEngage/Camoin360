@@ -4,6 +4,7 @@ import logging
 from datetime import timedelta
 from xml.etree import ElementTree as ET
 
+from ..background_processing import maintenance_cadence
 from . import maintenance_observations as observations
 from .account_sector_summary import SectorCountClient
 from .maintenance_dynamics import AggregateLimitExceeded, MaintenanceQueryError, RequestBudget, nonnegative_count, utc_timestamp
@@ -111,7 +112,8 @@ def save_snapshot(connection, result, now):
         fetched_at = EXCLUDED.fetched_at, source = EXCLUDED.source""", tuple(result[key] for key in columns) + (now, SOURCE))
 
 
-async def refresh_data_health(*, now=None, cadence_seconds=1800, force=False):
+async def refresh_data_health(*, now=None, cadence_seconds=None, force=False):
+    cadence_seconds = maintenance_cadence("data_health_seconds") if cadence_seconds is None else cadence_seconds
     now = observations.aware_timestamp(now or observations.utc_now())
     budget = RequestBudget(MAX_REQUESTS)
     try:
@@ -138,7 +140,8 @@ async def refresh_data_health(*, now=None, cadence_seconds=1800, force=False):
         return {"status": "error", "error": "database_unavailable", "coverage_complete": False}
 
 
-def home_data_health(snapshot, state, now, cadence_seconds=1800):
+def home_data_health(snapshot, state, now, cadence_seconds=None):
+    cadence_seconds = maintenance_cadence("data_health_seconds") if cadence_seconds is None else cadence_seconds
     stale = snapshot is None or (now - snapshot["fetched_at"]).total_seconds() >= cadence_seconds * 2 or state.get("status") == "error"
     classified = snapshot["classified_accounts"] if snapshot else None
     def percentage(count):

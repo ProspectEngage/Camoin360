@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  Alert, Box, CircularProgress, FormControl, InputLabel, MenuItem, Paper,
+  Alert, Box, Button, CircularProgress, FormControl, InputLabel, MenuItem, Paper,
   Select, Stack, Table, TableBody, TableCell, TableContainer, TableHead,
   TablePagination, TableRow, TextField, Typography,
 } from "@mui/material";
@@ -57,6 +57,7 @@ function managerName(row) {
 export default function SurveyComponent() {
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [reload, setReload] = useState(0);
   const [error, setError] = useState("");
   const [search, setSearch] = useState("");
   const [manager, setManager] = useState(ALL);
@@ -69,7 +70,9 @@ export default function SurveyComponent() {
 
   useEffect(() => {
     let active = true;
-    getCached(API_URL, { headers: getAuthHeaders(), timeout: 60000, ttl: 5 * 60 * 1000 })
+    setLoading(true);
+    setError("");
+    getCached(API_URL, { headers: getAuthHeaders(), timeout: 60000, ttl: 5 * 60 * 1000, force: reload > 0, params: reload > 0 ? { refresh: true } : undefined })
       .then((response) => {
         if (active) setRows(response.data?.rows || []);
       })
@@ -79,7 +82,7 @@ export default function SurveyComponent() {
       })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, []);
+  }, [reload]);
 
   const managers = useMemo(() => {
     const byId = new Map();
@@ -125,6 +128,7 @@ export default function SurveyComponent() {
 
   return (
     <Stack spacing={2.5}>
+      <Button disabled={loading} onClick={() => setReload((value) => value + 1)}>Refresh surveys</Button>
       {error && <Alert severity="error">{error}</Alert>}
       <Paper elevation={0} sx={{ border: "1px solid", borderColor: "divider", borderRadius: 2, p: 3 }}>
         <Typography color="text.secondary" variant="overline">Surveys Completed</Typography>

@@ -1,3 +1,4 @@
+import { useBackgroundProcessing } from "../backgroundProcessing";
 import { useEffect, useRef, useState } from "react";
 import {
   Alert, Box, Button, Chip, Paper, Skeleton, Stack, Table, TableBody,
@@ -70,6 +71,7 @@ function StatusChip({ account }) {
 }
 
 export default function MaintenanceHome() {
+  const { frontend_polling_enabled: pollingEnabled } = useBackgroundProcessing();
   const [view, setView] = useState("recent");
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -79,6 +81,7 @@ export default function MaintenanceHome() {
   const [reload, setReload] = useState(0);
   const requestVersion = useRef(0);
   const retryRequested = useRef(false);
+  const manualRequested = useRef(false);
   const preserveData = useRef(false);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -94,7 +97,9 @@ export default function MaintenanceHome() {
     setMoreError("");
     const force = retryRequested.current;
     retryRequested.current = false;
-    getCached(HOME_URL, { headers: getAuthHeaders(), params: { ...REQUEST_PARAMS, view }, ttl: CACHE_TTL, force })
+    const manual = manualRequested.current;
+    manualRequested.current = false;
+    getCached(HOME_URL, { headers: getAuthHeaders(), params: { ...REQUEST_PARAMS, view, ...(manual ? { refresh: true } : {}) }, ttl: CACHE_TTL, force, onSnapshot: ({ data: response }) => { if (requestVersion.current === version) { setData(response); setLoading(false); } } })
       .then(({ data: response }) => { if (requestVersion.current === version) setData(response); })
       .catch((requestError) => {
         if (requestVersion.current === version && !handleUnauthorized(requestError)) setError("Unable to load Sophie Maintenance. Please try again.");
@@ -105,7 +110,7 @@ export default function MaintenanceHome() {
 
   const coverageIncomplete = data?.reporting?.coverage_complete === false || data?.freshness?.discovery?.coverage_complete === false;
   useEffect(() => {
-    if (!data || loading || refreshing || error) return undefined;
+    if (!pollingEnabled || !data || loading || refreshing || error) return undefined;
     // Recheck PostgreSQL snapshots while coverage is incomplete, without clearing the page.
     // Expiring the API cache alone does not update mounted React state.
     const refresh = () => {
@@ -120,7 +125,7 @@ export default function MaintenanceHome() {
       if (timer !== null) window.clearTimeout(timer);
       window.removeEventListener("focus", refresh);
     };
-  }, [data, loading, refreshing, error, coverageIncomplete]);
+  }, [data, loading, refreshing, error, coverageIncomplete, pollingEnabled]);
 
   async function loadMore() {
     if (!data?.next_cursor || loadingMore) return;
@@ -154,15 +159,17 @@ export default function MaintenanceHome() {
   const rows = data?.recent_accounts || [];
   const snapshot = total.fetched_at ? `Snapshot · ${formatTimestamp(total.fetched_at, timezone)}` : "Snapshot unavailable";
 
-  if (error) return <Alert severity="error" action={<Button color="inherit" onClick={() => {
+  if (error && !data) return <Alert severity="error" action={<Button color="inherit" onClick={() => {
     retryRequested.current = true;
     setReload((value) => value + 1);
   }}>Retry</Button>}>{error}</Alert>;
 
   return <Stack spacing={{ xs: 3, sm: 4 }} aria-busy={loading}>
+    {error && <Alert severity="warning">{error} Showing the last saved data.</Alert>}
     {warning && <Alert severity="info" sx={{ py: 0.25 }} action={<Button color="inherit" disabled={refreshing} onClick={() => {
       preserveData.current = true;
       retryRequested.current = true;
+      manualRequested.current = true;
       setReload((value) => value + 1);
     }}>{refreshing ? "Refreshing…" : "Refresh"}</Button>}>{warning}</Alert>}
     <Box data-testid="home-kpis" sx={{ display: "grid", gridTemplateColumns: { xs: "minmax(0, 1fr)", sm: "repeat(2, minmax(0, 1fr))", lg: "repeat(4, minmax(0, 1fr))" }, gap: 2 }}>

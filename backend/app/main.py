@@ -7,19 +7,20 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
+from .background_processing import background_config
 from .database import get_auth_database_connection
 from .application_users_schema import verify_application_users_schema
 from .services.application_auth_configuration import require_auth_configuration
 from .routes.accounts import router as accounts_router
 from .routes.ai import router as ai_router
-from .routes.auth import get_user_from_token, router as auth_router, user_has_module
+from .routes.auth import get_user_from_token, require_user, router as auth_router, user_has_module
 from .routes.client_users import router as client_users_router
 from .routes.company_financials import router as company_financials_router
 from .routes.employee_productivity import router as employee_productivity_router
@@ -37,28 +38,39 @@ from .services.newsletter import run_snapshot_scheduler
 
 @asynccontextmanager
 async def lifespan(app):
+    from .refresh_limits import RefreshLimits
+    RefreshLimits.from_env()
+    from .services.report_refresh_registry import SPECS, freshness_seconds
+    for kind in SPECS:
+        freshness_seconds(kind)
+    processing = background_config()  # Fail startup on invalid policy before any work.
     configuration = require_auth_configuration(os.environ)
     def verify_auth():
         with get_auth_database_connection() as connection:
+            from .workers.report_refresh_schema import verify as verify_report_schema
+            verify_report_schema(connection)
             verify_application_users_schema(connection, expected_schema=os.getenv("AUTH_DATABASE_SCHEMA", "public"))
             marker = connection.execute("SELECT signing_key_digest FROM application_auth_bootstrap WHERE singleton=1").fetchone()
             if marker and not hmac.compare_digest(marker["signing_key_digest"], hashlib.sha256(configuration.secret_key.encode()).hexdigest()):
                 raise RuntimeError("Authentication signing configuration does not match bootstrap")
     await asyncio.to_thread(verify_auth)
-    newsletter_task = asyncio.create_task(run_snapshot_scheduler())
+    newsletter_task = asyncio.create_task(run_snapshot_scheduler()) if processing.newsletter_scheduler else None
     try:
         yield
     finally:
-        newsletter_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await newsletter_task
+        from .services.report_refresh import shutdown
+        await shutdown()
+        if newsletter_task is not None:
+            newsletter_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await newsletter_task
 
 
 app = FastAPI(lifespan=lifespan)
 
 MODULE_PATH_RULES = [
     ("prospecting", ("/pe-clients", "/pe-qualified-leads", "/marketing-lists", "/organizations", "/users")),
-    ("management", ("/management", "/economic-indicators", "/company-financials", "/marketing", "/productivity", "/employee-productivity", "/software-subscriptions", "/ai")),
+    ("management", ("/management", "/economic-indicators", "/company-financials", "/marketing", "/productivity", "/employee-productivity", "/software-subscriptions", "/surveys", "/ai")),
     ("main", ("/metrics", "/accounts", "/maintenance")),
 ]
 
@@ -138,6 +150,28 @@ app.include_router(organizations_router)
 app.include_router(quickbooks_router)
 app.include_router(software_subscriptions_router)
 app.include_router(surveys_router)
+
+
+@app.get("/refresh-status/{report_key}")
+async def report_status(report_key: str, execution_id: str | None = None, _user=Depends(require_user)):
+    from .services.report_refresh import status
+    from .refresh_limits import RefreshBudget, RefreshLimits, execution_budget
+    limits=RefreshLimits.from_env()
+    try:
+        with execution_budget(RefreshBudget(limits,deadline=__import__("time").monotonic()+limits.sync_timeout_seconds)):
+            result=await asyncio.wait_for(status(report_key, execution_id, _user), timeout=limits.sync_timeout_seconds)
+    except asyncio.TimeoutError:
+        raise HTTPException(504, 'Refresh status deadline reached; saved data is retained.') from None
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, 'Refresh status is temporarily unavailable; saved data is retained.') from None
+    return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
+
+
+@app.get("/processing-config")
+async def processing_settings(_user=Depends(require_user)):
+    return background_config().public_settings()
 
 
 @app.get("/")

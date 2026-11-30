@@ -17,7 +17,8 @@ from backend.app.services import maintenance_home as home
 from backend.app.services import maintenance_total as total_fallback
 from backend.app.services import maintenance_observations as observations
 from backend.app.services.test_maintenance_observations import NOW
-from backend.app.testing_support import temporary_database
+from backend.app.testing_support import temporary_database, running_refresh_row
+from backend.app.services import report_refresh
 
 
 class HomeApiTest(unittest.TestCase):
@@ -47,6 +48,8 @@ class HomeApiTest(unittest.TestCase):
             patcher = patch(target, side_effect=AssertionError("Network call forbidden"))
             self.forbidden.append(patcher.start())
             self.addCleanup(patcher.stop)
+        patcher = patch.object(report_refresh, "submit", AsyncMock(return_value=(running_refresh_row("maintenance_total"), False)))
+        self.submit = patcher.start(); self.addCleanup(patcher.stop)
         self.seed_snapshots()
 
     def tearDown(self):
@@ -253,56 +256,56 @@ class HomeApiTest(unittest.TestCase):
             self.assertTrue(result["metrics"]["total_dynamics_accounts"]["is_stale"])
             fallback.assert_not_awaited()
 
-    def test_missing_snapshot_fallback_returns_and_persists_total_independent_of_coverage(self):
+    def test_missing_snapshot_acknowledges_owned_refresh_and_retains_unknown(self):
         with database.get_database_connection() as connection:
             connection.execute("DELETE FROM maintenance_total_account_snapshot")
-            connection.execute("UPDATE maintenance_sync_state SET coverage_complete = FALSE, status = 'incomplete' WHERE sync_key = 'discovery'")
-        client = AsyncMock()
-        client.__aenter__.return_value = client
-        client.total_count.return_value = 1749732
-        with patch.object(total_fallback, "MaintenanceDynamicsClient", return_value=client), patch.object(total_fallback, "utc_now", return_value=NOW):
-            result = self.get().json()
-            self.assertEqual(result["metrics"]["total_dynamics_accounts"]["value"], 1749732)
-            self.assertFalse(result["reporting"]["coverage_complete"])
-            self.assertFalse(result["metrics"]["enrichment_success_rate"]["coverage_complete"])
-            self.assertNotIn("Total Account snapshot is unavailable.", result["warnings"])
-            with database.get_database_connection() as connection:
-                self.assertEqual(observations._total_snapshot(connection)["value"], 1749732)
-            self.assertEqual(self.get("/maintenance/home?view=attention").json()["metrics"]["total_dynamics_accounts"]["value"], 1749732)
-        client.total_count.assert_awaited_once()
+            connection.execute("UPDATE maintenance_sync_state SET coverage_complete = FALSE WHERE sync_key = 'discovery'")
+        result = self.get().json()
+        self.assertIsNone(result['metrics']['total_dynamics_accounts']['value'])
+        self.assertEqual(result['refresh']['status'], 'running')
+        self.assertFalse(result['reporting']['coverage_complete'])
+        self.submit.assert_awaited_once()
+        with database.get_database_connection() as connection:
+            self.assertIsNone(observations._total_snapshot(connection))
 
-    def test_fallback_persistence_failure_retains_valid_total_and_sanitizes_warning(self):
+    def test_testing_manual_total_refresh_is_explicit_and_navigation_is_read_only(self):
         with database.get_database_connection() as connection:
-            connection.execute("DELETE FROM maintenance_total_account_snapshot")
-        client = AsyncMock()
-        client.__aenter__.return_value = client
-        client.total_count.return_value = 1749732
-        with patch.object(total_fallback, "MaintenanceDynamicsClient", return_value=client), patch.object(total_fallback, "_save_total", side_effect=RuntimeError("Bearer SECRET")), self.assertLogs(total_fallback.logger, level="WARNING") as logs:
-            result = self.get().json()
-            self.assertEqual(result["metrics"]["total_dynamics_accounts"]["value"], 1749732)
-            self.assertNotIn("SECRET", json.dumps(result) + str(logs.output))
-            self.assertEqual(self.get("/maintenance/home?days=7").json()["metrics"]["total_dynamics_accounts"]["value"], 1749732)
-        client.total_count.assert_awaited_once()
+            connection.execute('DELETE FROM maintenance_total_account_snapshot')
+        with patch.dict(os.environ, {'BACKGROUND_PROCESSING_PROFILE':'testing','BACKGROUND_PROCESSING_ENABLED':'false'}):
+            ordinary=self.get().json()
+            self.assertIsNone(ordinary['metrics']['total_dynamics_accounts']['value'])
+            self.submit.assert_not_awaited()
+            manual=self.get('/maintenance/home?refresh=true').json()
+            self.assertEqual(manual['refresh']['status'],'running')
+            self.assertTrue(self.submit.await_args.kwargs['manual'])
 
-    def test_fallback_dynamics_failure_returns_unknown_and_actual_zero_is_preserved(self):
+    def test_saved_only_home_read_cannot_start_missing_snapshot_fallback(self):
+        with database.get_database_connection() as connection:
+            connection.execute('DELETE FROM maintenance_total_account_snapshot')
+        with patch.dict(os.environ,{'BACKGROUND_PROCESSING_ENABLED':'true','AUTO_CACHE_REFRESH_ENABLED':'true'}):
+            response=self.client.get('/maintenance/home',headers={'Authorization':'Bearer allowed','X-Report-Saved-Only':'true'})
+        self.assertEqual(response.status_code,200)
+        self.assertIsNone(response.json()['metrics']['total_dynamics_accounts']['value'])
+        self.submit.assert_not_awaited()
+
+    def test_failed_missing_snapshot_refresh_never_fabricates_total(self):
         with database.get_database_connection() as connection:
             connection.execute("DELETE FROM maintenance_total_account_snapshot")
-        client = AsyncMock()
-        client.__aenter__.return_value = client
-        client.total_count.side_effect = RuntimeError("Bearer SECRET")
-        with patch.object(total_fallback, "MaintenanceDynamicsClient", return_value=client), self.assertLogs(total_fallback.logger, level="WARNING") as logs:
-            result = self.get().json()
-            self.assertIsNone(result["metrics"]["total_dynamics_accounts"]["value"])
-            self.assertIn("Dynamics total Account count is temporarily unavailable.", result["warnings"])
-            self.assertNotIn("SECRET", json.dumps(result) + str(logs.output))
-        maintenance.home_cache.invalidate()
-        total_fallback.total_fallback_cache.invalidate()
-        client.total_count.side_effect = None
-        client.total_count.return_value = 0
-        with patch.object(total_fallback, "MaintenanceDynamicsClient", return_value=client):
-            self.assertEqual(self.get().json()["metrics"]["total_dynamics_accounts"]["value"], 0)
+        row = running_refresh_row('maintenance_total')
+        row.update(status='failed', error_code='provider_failure')
+        self.submit.return_value = (row, False)
+        result = self.get().json()
+        self.assertIsNone(result['metrics']['total_dynamics_accounts']['value'])
+        self.assertEqual(result['refresh']['status'], 'failed')
+        self.assertIn('Total Account snapshot is unavailable.', result['warnings'])
+
+    def test_missing_snapshot_refresh_ack_does_not_hide_saved_zero(self):
         with database.get_database_connection() as connection:
-            self.assertEqual(observations._total_snapshot(connection)["value"], 0)
+            connection.execute("DELETE FROM maintenance_total_account_snapshot")
+        self.assertIsNone(self.get().json()['metrics']['total_dynamics_accounts']['value'])
+        with database.get_database_connection() as connection:
+            observations._save_total(connection, 0, NOW)
+        self.assertEqual(self.get().json()['metrics']['total_dynamics_accounts']['value'], 0)
 
     def test_actual_zero_total_is_not_unknown(self):
         with database.get_database_connection() as connection:

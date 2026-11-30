@@ -1,6 +1,7 @@
+import { getReport } from "../reportRequests";
+import { useBackgroundProcessing } from "../backgroundProcessing";
 import { filterReportingRows } from "../reportingPeriod";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import axios from "axios";
 import {
   Alert,
   Box,
@@ -139,6 +140,7 @@ function FinancialFeeChart({ barColor, data, dateDescription, title }) {
 }
 
 export default function ProductivityProjects({ filters } = {}) {
+  const { frontend_polling_enabled: pollingEnabled } = useBackgroundProcessing();
   const isMountedRef = useRef(true);
   const [metrics, setMetrics] = useState({
     contracted_projects: [],
@@ -154,7 +156,7 @@ export default function ProductivityProjects({ filters } = {}) {
   const [error, setError] = useState("");
   const [selectedMonth, setSelectedMonth] = useState(null);
 
-  const fetchMetrics = useCallback(async ({ silent = false } = {}) => {
+  const fetchMetrics = useCallback(async ({ silent = false, refresh = false } = {}) => {
     if (!isMountedRef.current) return;
 
     if (silent) {
@@ -165,7 +167,20 @@ export default function ProductivityProjects({ filters } = {}) {
     setError("");
 
     try {
-      const response = await axios.get(API_URL, { headers: getAuthHeaders() });
+      const response = await getReport(API_URL, { headers: getAuthHeaders(), params: refresh ? { refresh: true } : undefined }, (response) => {
+      if (!isMountedRef.current) return;
+
+      setMetrics({
+        contracted_projects: response.data?.contracted_projects || [],
+        financial_rows_errors: response.data?.financial_rows_errors || [],
+        months: response.data?.months || [],
+        proposed_opportunities: response.data?.proposed_opportunities || [],
+        service_lines: response.data?.service_lines || [],
+        total_projects: response.data?.total_projects || 0,
+        updated_at: response.data?.updated_at || "",
+      });
+      setIsLoading(false);
+    });
 
       if (!isMountedRef.current) return;
 
@@ -198,15 +213,15 @@ export default function ProductivityProjects({ filters } = {}) {
     isMountedRef.current = true;
     fetchMetrics();
 
-    const intervalId = setInterval(() => {
+    const intervalId = pollingEnabled ? setInterval(() => {
       fetchMetrics({ silent: true });
-    }, REFRESH_INTERVAL_MS);
+    }, REFRESH_INTERVAL_MS) : null;
 
     return () => {
       isMountedRef.current = false;
       clearInterval(intervalId);
     };
-  }, [fetchMetrics]);
+  }, [fetchMetrics, pollingEnabled]);
 
   const filteredMonths = useMemo(
     () => filterReportingRows(metrics.months, filters),
@@ -276,7 +291,7 @@ export default function ProductivityProjects({ filters } = {}) {
         </Typography>
         <Button
           disabled={isRefreshing}
-          onClick={() => fetchMetrics({ silent: true })}
+          onClick={() => fetchMetrics({ silent: true, refresh: true })}
           size="small"
           variant="outlined"
           sx={{ alignSelf: { xs: "flex-start", sm: "auto" }, borderRadius: 1, fontSize: "0.75rem", fontWeight: 700 }}

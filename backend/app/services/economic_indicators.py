@@ -1,4 +1,6 @@
 import asyncio
+
+from ..background_processing import saved_report_or_none
 import csv
 import io
 from datetime import datetime, timezone
@@ -244,6 +246,9 @@ def _is_cache_fresh() -> bool:
 
 
 async def get_economic_indicators(force_refresh: bool = False) -> dict[str, Any]:
+    saved = saved_report_or_none(_cache.get("data"), manual=force_refresh)
+    if saved is not None:
+        return saved
     if not force_refresh and _cache.get("data") and _is_cache_fresh():
         return _cache["data"]
 

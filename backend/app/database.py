@@ -28,6 +28,17 @@ def _require_database_url() -> str:
 
 
 def _connect(**kwargs):
+    from .refresh_limits import current_budget
+    budget = current_budget()
+    if budget:
+        remaining = budget.remaining()
+        kwargs['connect_timeout'] = min(kwargs.get('connect_timeout', 2), 2)
+        extra = f"-c statement_timeout={max(1, min(budget.limits.db_timeout_ms, int(remaining*1000)))} -c lock_timeout=1000"
+        kwargs['options'] = (kwargs.get('options', '') + ' ' + extra).strip()
+    if kwargs.get('options'):
+        from psycopg.conninfo import conninfo_to_dict
+        base = conninfo_to_dict(_require_database_url()).get('options', '')
+        kwargs['options'] = (base + ' ' + kwargs['options']).strip()
     return psycopg.connect(_require_database_url(), row_factory=dict_row, **kwargs)
 
 
@@ -49,6 +60,12 @@ class _CompatConnection:
         self._connection = connection
 
     def execute(self, sql, parameters=None):
+        from .refresh_limits import current_budget
+        budget = current_budget()
+        if budget:
+            milliseconds = max(1, min(budget.limits.db_timeout_ms, int(budget.remaining()*1000)))
+            if milliseconds < budget.limits.db_timeout_ms:
+                self._connection.execute("SELECT set_config('statement_timeout', %s, true)", (str(min(milliseconds,2000)),))
         translated = _translate_placeholders(sql, parameters)
         if parameters is None:
             return self._connection.execute(translated)
@@ -58,12 +75,24 @@ class _CompatConnection:
         seq_of_parameters = list(seq_of_parameters)
         if not seq_of_parameters:
             return
+        from .refresh_limits import current_budget
+        if current_budget():
+            for parameters in seq_of_parameters:
+                self.execute(sql, parameters)
+            return
         translated = _translate_placeholders(sql, seq_of_parameters[0])
         cursor = self._connection.cursor()
         cursor.executemany(translated, seq_of_parameters)
         return cursor
 
     def commit(self):
+        from .refresh_limits import current_budget
+        budget=current_budget()
+        if budget and self._connection.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+            budget.remaining()
+            if budget.owner:
+                from .services.report_refresh_store import fence
+                fence(self._connection,*budget.owner)
         self._connection.commit()
 
     def __getattr__(self, name):
@@ -78,6 +107,8 @@ def initialize_database(force: bool = False, **connection_options):
     connection = _connect(**connection_options)
     wrapped = _CompatConnection(connection)
     try:
+        from .report_refresh_schema import initialize_report_refresh_schema
+        initialize_report_refresh_schema(wrapped)
         wrapped.execute(
             """
             CREATE TABLE IF NOT EXISTS organizations (
@@ -628,7 +659,7 @@ def initialize_database(force: bool = False, **connection_options):
 @contextmanager
 def get_auth_database_connection():
     """Auth-only transaction: never initializes, seeds, or changes business tables."""
-    connection = _connect()
+    connection = _connect(connect_timeout=2, options='-c statement_timeout=3000 -c lock_timeout=1000')
     try:
         yield _CompatConnection(connection)
         connection.commit()
@@ -646,9 +677,18 @@ def get_database_connection(**connection_options):
     wrapped = _CompatConnection(connection)
 
     try:
+        from .refresh_limits import current_budget
+        budget = current_budget()
+        if budget and budget.owner:
+            from .services.report_refresh_store import fence
+            fence(connection, *budget.owner)
         yield wrapped
+        if budget and connection.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+            budget.remaining()
+            if budget.owner:
+                fence(connection, *budget.owner)
         connection.commit()
-    except Exception:
+    except BaseException:
         connection.rollback()
         raise
     finally:

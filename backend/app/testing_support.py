@@ -7,6 +7,16 @@ import psycopg
 from . import database
 
 
+def running_refresh_row(kind='website'):
+    """Synthetic HTTP acknowledgment fixture; does not start a provider."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    return dict(report_key='a'*64, report_type=kind, execution_id=uuid.uuid4(),
+                status='running', trigger='manual', started_at=now, observed_at=now,
+                deadline_at=now+timedelta(seconds=300), last_success_at=None,
+                request_limit=512, payload=None)
+
+
 def temporary_database():
     """Isolate a test against a fresh, throwaway PostgreSQL schema.
 

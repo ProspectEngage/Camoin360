@@ -1,6 +1,7 @@
+import { getReport } from "../reportRequests";
+import { useBackgroundProcessing } from "../backgroundProcessing";
 import { filterReportingRows } from "../reportingPeriod";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import axios from "axios";
 import {
   Area,
   AreaChart,
@@ -174,6 +175,7 @@ function InflationTable({ rows }) {
 }
 
 export default function EconomicIndicators({ filters } = {}) {
+  const { frontend_polling_enabled: pollingEnabled } = useBackgroundProcessing();
   const isMountedRef = useRef(true);
   const [series, setSeries] = useState(EMPTY_SERIES);
   const [cpiTable, setCpiTable] = useState([]);
@@ -194,10 +196,23 @@ export default function EconomicIndicators({ filters } = {}) {
     setError("");
 
     try {
-      const response = await axios.get(API_URL, {
+      const response = await getReport(API_URL, {
         headers: getAuthHeaders(),
         params: refresh ? { refresh: true } : undefined,
+      }, (response) => {
+      if (!isMountedRef.current) return;
+
+      setSeries({
+        sentiment: response.data?.series?.sentiment || [],
+        gdp: response.data?.series?.gdp || [],
+        treasury: response.data?.series?.treasury || [],
+        housing: response.data?.series?.housing || [],
       });
+      setCpiTable(response.data?.cpi_table || []);
+      setSources(response.data?.sources || {});
+      setUpdatedAt(response.data?.updated_at || "");
+      setIsLoading(false);
+    });
 
       if (!isMountedRef.current) return;
 
@@ -229,15 +244,15 @@ export default function EconomicIndicators({ filters } = {}) {
   useEffect(() => {
     isMountedRef.current = true;
     fetchIndicators();
-    const intervalId = setInterval(() => {
+    const intervalId = pollingEnabled ? setInterval(() => {
       fetchIndicators({ silent: true });
-    }, REFRESH_INTERVAL_MS);
+    }, REFRESH_INTERVAL_MS) : null;
 
     return () => {
       isMountedRef.current = false;
       clearInterval(intervalId);
     };
-  }, [fetchIndicators]);
+  }, [fetchIndicators, pollingEnabled]);
 
   const sentiment = useMemo(() => filterReportingRows(series.sentiment, filters), [series.sentiment, filters]);
   const gdp = useMemo(() => filterReportingRows(series.gdp, filters), [series.gdp, filters]);
