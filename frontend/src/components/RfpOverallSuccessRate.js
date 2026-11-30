@@ -1,6 +1,7 @@
+import { getReport } from "../reportRequests";
+import { Button } from "@mui/material";
 import { matchesReportingPeriod } from "../reportingPeriod";
 import { useEffect, useMemo, useState } from "react";
-import axios from "axios";
 import { Alert, Box, CircularProgress, FormControl, InputLabel, MenuItem, Paper, Select, Stack, Tooltip, Typography } from "@mui/material";
 import {
   CartesianGrid,
@@ -21,21 +22,26 @@ const ALL_SERVICE_LINES = "all";
 export default function RfpOverallSuccessRate({ filters }) {
   const [metrics, setMetrics] = useState({ series: [] });
   const [error, setError] = useState("");
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshButton = <Button sx={{ gridColumn: "1 / -1", justifySelf: "end" }} disabled={refreshing} onClick={() => setRefreshVersion((value) => value + 1)}>Refresh</Button>;
   const [loading, setLoading] = useState(true);
   const [serviceLine, setServiceLine] = useState(ALL_SERVICE_LINES);
 
   useEffect(() => {
     let active = true;
-    axios.get(`${API_BASE_URL}/management/rfp-success-rate`, { headers: getAuthHeaders() })
+    setError("");
+    setRefreshing(true);
+    getReport(`${API_BASE_URL}/management/rfp-success-rate`, { headers: getAuthHeaders(), params: refreshVersion ? { refresh: true } : undefined })
       .then((response) => { if (active) setMetrics(response.data || { series: [] }); })
       .catch((requestError) => {
         if (!handleUnauthorized(requestError) && active) {
           setError(getApiErrorMessage(requestError, "Unable to load RFP success rates from Dynamics."));
         }
       })
-      .finally(() => { if (active) setLoading(false); });
+      .finally(() => { if (active) { setLoading(false); setRefreshing(false); } });
     return () => { active = false; };
-  }, []);
+  }, [refreshVersion]);
 
   const data = useMemo(() => {
     const matchingRows = (metrics.series || []).filter(
@@ -73,6 +79,7 @@ export default function RfpOverallSuccessRate({ filters }) {
 
   return (
     <Stack spacing={2.5}>
+      {refreshButton}
       {error ? <Alert severity="error">{error}</Alert> : null}
       <Box
         sx={{

@@ -1,5 +1,5 @@
+import { getReport } from "../reportRequests";
 import { useEffect, useState } from "react";
-import axios from "axios";
 import { Alert, Box, Button, CircularProgress, Paper, Stack, Typography } from "@mui/material";
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { API_BASE_URL, getApiErrorMessage, getAuthHeaders, handleUnauthorized } from "../auth";
@@ -17,8 +17,8 @@ export default function NewsletterSubscribers({ filters }) {
     let active = true;
     setLoading(true);
     setError("");
-    axios.get(`${API_BASE_URL}/marketing/newsletter-subscribers`, {
-      headers: getAuthHeaders(), timeout: 60000,
+    getReport(`${API_BASE_URL}/marketing/newsletter-subscribers`, {
+      headers: getAuthHeaders(), timeout: 60000, params: reload ? { refresh: true } : undefined,
     }).then(({ data }) => {
       if (active) setMetrics(data);
     }).catch((requestError) => {
@@ -35,7 +35,7 @@ export default function NewsletterSubscribers({ filters }) {
           <Typography fontWeight={800}>Newsletter Subscribers</Typography>
           <Typography color="text.secondary" variant="body2">Economic Navigator Newsletter (Real Time)</Typography>
         </Box>
-        <Button size="small" variant="outlined" disabled={loading} onClick={() => setReload((value) => value + 1)}>Reload</Button>
+        <Button size="small" variant="outlined" disabled={loading} onClick={() => setReload((value) => value + 1)}>Refresh</Button>
       </Stack>
       {error && <Alert severity="error" sx={{ mt: 2 }}>{error}</Alert>}
       {metrics.warning && <Alert severity="warning" sx={{ mt: 2 }}>{metrics.warning}</Alert>}
@@ -58,7 +58,7 @@ export default function NewsletterSubscribers({ filters }) {
         </>
       ) : <Typography color="text.secondary" sx={{ py: 6, textAlign: "center" }}>No subscriber snapshots match this reporting period.</Typography>}
       <Typography color="text.secondary" variant="caption" component="p" sx={{ mt: 2, mb: 0 }}>
-        Tracking began September 23, 2026. Each month shows its latest subscriber count. The current month updates on Mondays at 9 a.m. Eastern; previous months stay unchanged.
+        Tracking began September 23, 2026. Each month shows its latest subscriber count. {metrics.automatic_updates_enabled === false ? "Automatic weekly updates are paused;" : "The current month updates on Mondays at 9 a.m. Eastern;"} previous months stay unchanged.
         {metrics.next_snapshot_at ? ` Next scheduled update: ${formatDate(metrics.next_snapshot_at)}.` : ""}
       </Typography>
     </Paper>

@@ -1,3 +1,4 @@
+from ..services.report_refresh import managed_report, bounded_read
 import hmac
 import json
 import os
@@ -9,6 +10,7 @@ from datetime import date
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field, SecretStr, field_validator
 
+from ..background_processing import automatic_refresh_allowed, background_config
 from .auth import require_user
 from ..services.cache import AsyncStaleCache
 from ..services.account_enrichment_history import automatic_enrichment_request
@@ -133,6 +135,7 @@ async def fetch_accounts():
 
 
 @router.get("/accounts/data-quality")
+@managed_report("legacy_quality")
 async def fetch_accounts_data_quality(
     background_tasks: BackgroundTasks,
     page: int = Query(default=0, ge=0),
@@ -160,26 +163,32 @@ async def fetch_accounts_data_quality(
                 detail="column_filters must be valid JSON",
             ) from exc
 
-        result = get_accounts_data_quality_page(
-            page=page,
-            page_size=page_size,
-            search=search,
-            sector=sector,
-            missing_field=missing_field,
-            states=[value for value in states.split("|") if value],
-            country=country,
-            cities=[value for value in cities.split("|") if value],
-            needs_attention=needs_attention,
-            column_filters=parsed_column_filters if isinstance(parsed_column_filters, dict) else {},
-            sort_key=sort_key,
-            sort_direction=sort_direction,
-        )
+        def read_page():
+            return get_accounts_data_quality_page(
+                page=page,
+                page_size=page_size,
+                search=search,
+                sector=sector,
+                missing_field=missing_field,
+                states=[value for value in states.split("|") if value],
+                country=country,
+                cities=[value for value in cities.split("|") if value],
+                needs_attention=needs_attention,
+                column_filters=parsed_column_filters if isinstance(parsed_column_filters, dict) else {},
+                sort_key=sort_key,
+                sort_direction=sort_direction,
+            )
+        result = read_page()
+        manual_completed = refresh and not (background_config().auto_cache_refresh and background_config().frontend_polling) and not metadata_only
+        if manual_completed and result["sync"]["status"] != "syncing":
+            await refresh_accounts_data_quality_cache(force_refresh=True)
+            result = read_page()
         if metadata_only:
             result["data"] = []
             result["count"] = 0
             return result
-        if result["sync"]["status"] != "syncing" and (refresh or result["sync"]["is_stale"] or result["total_count"] == 0):
-            background_tasks.add_task(refresh_accounts_data_quality_cache)
+        if not manual_completed and automatic_refresh_allowed(refresh) and result["sync"]["status"] != "syncing" and (refresh or result["sync"]["is_stale"] or result["total_count"] == 0):
+            background_tasks.add_task(refresh_accounts_data_quality_cache, **({"force_refresh": True} if refresh else {}))
     except Exception as exc:
         if isinstance(exc, HTTPException):
             raise
@@ -192,6 +201,7 @@ async def fetch_accounts_data_quality(
 
 
 @router.get("/accounts/data-quality/search")
+@bounded_read
 async def search_accounts_data_quality(
     page: int = Query(default=0, ge=0),
     enrichment_fields: bool = Query(default=False),
@@ -230,14 +240,19 @@ async def search_accounts_data_quality(
 
 
 @router.get("/accounts/summary-analytics")
-async def fetch_account_summary_analytics(_user=Depends(require_user)):
+@managed_report("sector")
+async def fetch_account_summary_analytics(refresh: bool = False, _user=Depends(require_user)):
     try:
         return await read_cache.get(
             "summary",
-            get_account_sector_counts,
+            (lambda: get_account_sector_counts(force_refresh=True)) if refresh else get_account_sector_counts,
+            allow_refresh=automatic_refresh_allowed(refresh),
+            force_refresh=refresh,
             ttl_seconds=SUMMARY_TTL_SECONDS,
             stale_seconds=STALE_GRACE_SECONDS,
         )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -246,6 +261,7 @@ async def fetch_account_summary_analytics(_user=Depends(require_user)):
 
 
 @router.get("/pe-clients")
+@bounded_read
 async def fetch_pe_clients(
     limit: int = Query(default=1000, ge=1, le=5000),
     _user=Depends(require_user),
@@ -262,7 +278,9 @@ async def fetch_pe_clients(
 
 
 @router.get("/pe-qualified-leads")
+@managed_report("qualified")
 async def fetch_pe_qualified_leads(
+    refresh: bool = False,
     year: int | None = Query(default=None, ge=2000, le=2100),
     month: int | None = Query(default=None, ge=1, le=12),
     limit: int = Query(default=1000, ge=1, le=5000),
@@ -279,8 +297,12 @@ async def fetch_pe_qualified_leads(
     if month and not year:
         reporting_filters["quarter"] = quarter or (month - 1) // 3 + 1
     kwargs = {"reporting_filters": reporting_filters} if reporting_filters else {}
+    if refresh:
+        kwargs["force_refresh"] = True
     try:
         return await get_pe_qualified_leads(year=year, month=month, limit=limit, **kwargs)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -333,6 +355,7 @@ async def add_pe_client_user(request: PEClientUserCreateRequest, _user=Depends(r
 
 
 @router.get("/marketing-lists")
+@bounded_read
 async def fetch_marketing_lists(
     limit: int = Query(default=500, ge=1, le=5000),
     created_from: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
@@ -362,7 +385,9 @@ async def fetch_marketing_lists(
 
 
 @router.get("/marketing-lists/conversion-analysis/summary")
+@managed_report("conversion")
 async def fetch_marketing_list_conversion_analysis(
+    refresh: bool = False,
     limit: int = Query(default=100, ge=1, le=500),
     years: list[str] | None = Query(default=None),
     match_mode: str = Query(default="same_year", pattern="^(same_year|any_time|on_after_list_creation)$"),
@@ -391,9 +416,13 @@ async def fetch_marketing_list_conversion_analysis(
                 exclusion_keywords,
                 size_threshold,
             ),
+            allow_refresh=automatic_refresh_allowed(refresh),
+            force_refresh=refresh,
             ttl_seconds=MARKETING_LIST_TTL_SECONDS,
             stale_seconds=STALE_GRACE_SECONDS,
         )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -402,6 +431,7 @@ async def fetch_marketing_list_conversion_analysis(
 
 
 @router.get("/marketing-lists/{list_id}/members")
+@bounded_read
 async def fetch_marketing_list_members(list_id: UUID, _user=Depends(require_user)):
     try:
         return await read_cache.get(
@@ -494,6 +524,10 @@ async def enrich_one(
     _api_key: None = Depends(_require_power_automate_api_key),
 ):
     """Power Automate entry point for safe, one-account Seamless enrichment."""
+    if not background_config().automatic_enrichment:
+        return {"account_id": account_id, "account_name": None, "status": "disabled",
+                "reason_code": "automatic_enrichment_disabled", "skipped_reason": "Automatic enrichment is disabled.",
+                "fields_updated": [], "retryable": False}
     async with automatic_enrichment_request(account_id) as attempt:
         result = await enrich_one_account(account_id)
         attempt.finish(result)

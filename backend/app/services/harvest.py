@@ -9,6 +9,8 @@ from pathlib import Path
 
 import httpx
 from dotenv import load_dotenv
+
+from ..background_processing import saved_report_or_none
 from ..database import get_database_connection
 from .reporting_period import reporting_days, matches_reporting_date
 
@@ -418,7 +420,14 @@ def run_employee_weekly_hours_refresh(year=None, month=None, reporting_filters=N
     return asyncio.run(refresh_employee_weekly_hours_cache(year, month, reporting_filters))
 
 
-async def get_billable_breakdown(year, month=None):
+_billable_breakdown_cache = {}
+
+
+async def get_billable_breakdown(year, month=None, *, force_refresh=False):
+    key = (year, month)
+    saved = saved_report_or_none(_billable_breakdown_cache.get(key), manual=force_refresh)
+    if saved is not None:
+        return saved
     if month:
         start_date = date(year, month, 1)
         end_date = date(year, month, monthrange(year, month)[1])
@@ -443,10 +452,14 @@ async def get_billable_breakdown(year, month=None):
     billable_hours = round(billable_hours, 2)
     non_billable_hours = round(non_billable_hours, 2)
 
-    return {
+    result = {
         "billable_hours": billable_hours,
         "non_billable_hours": non_billable_hours,
         "total_hours": round(billable_hours + non_billable_hours, 2),
         "scope": "consulting",
         "excluded_scope": "prospect_engage",
     }
+    _billable_breakdown_cache[key] = result
+    if len(_billable_breakdown_cache) > 64:
+        _billable_breakdown_cache.pop(next(iter(_billable_breakdown_cache)))
+    return result

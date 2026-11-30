@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 from dotenv import load_dotenv
 
+from ..background_processing import saved_report_or_none
 from ..database import get_database_connection
 
 
@@ -18,7 +19,6 @@ DEFAULT_TIMEOUT_SECONDS = 12
 DEFAULT_MINOR_VERSION = "75"
 DEFAULT_START_YEAR = 2021
 MAX_CONCURRENT_REPORT_MONTHS = 2
-MAX_REPORT_RETRIES = 3
 OAUTH_STATE_TTL_SECONDS = 10 * 60
 DEFAULT_FRONTEND_BASE_URL = "https://camoin360.com"
 DEFAULT_ORGANIZATION_KEY = "camoin360"
@@ -654,7 +654,7 @@ async def _get_access_token(client: httpx.AsyncClient, config: dict[str, str]) -
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code in {400, 401}:
             if config.get("token_source") == "database":
-                _mark_connection_needs_reconnect(config["organization_id"])
+                _mark_connection_needs_reconnect(config["organization_id"], config['realm_id'], config['refresh_token'])
             raise QuickBooksConnectionRequiredError("QuickBooks Online authorization needs to be renewed for your organization.") from exc
         raise
     token_payload = response.json()
@@ -664,7 +664,7 @@ async def _get_access_token(client: httpx.AsyncClient, config: dict[str, str]) -
         access_token_expires_at = now.timestamp() + int(token_payload.get("expires_in") or 3600)
         refresh_token_expires_at = now.timestamp() + int(token_payload.get("x_refresh_token_expires_in") or 0)
         with get_database_connection() as connection:
-            connection.execute(
+            updated = connection.execute(
                 """
                 UPDATE quickbooks_connections
                 SET access_token = ?,
@@ -672,21 +672,26 @@ async def _get_access_token(client: httpx.AsyncClient, config: dict[str, str]) -
                     access_token_expires_at = to_timestamp(?),
                     refresh_token_expires_at = to_timestamp(?),
                     updated_at = CURRENT_TIMESTAMP
-                WHERE organization_key = ?
+                WHERE organization_id = ? AND realm_id = ? AND refresh_token = ?
                 """,
                 (
                     token_payload["access_token"],
                     token_payload.get("refresh_token") or config["refresh_token"],
                     access_token_expires_at,
                     refresh_token_expires_at,
-                    config["organization_key"],
+                    config["organization_id"],
+                    config['realm_id'],
+                    config['refresh_token'],
                 ),
             )
+            if updated.rowcount != 1:
+                from ..refresh_limits import RefreshLimitExceeded
+                raise RefreshLimitExceeded('data_scope_changed')
 
     return token_payload["access_token"]
 
 
-def _mark_connection_needs_reconnect(organization_id: int):
+def _mark_connection_needs_reconnect(organization_id: int, realm_id: str, refresh_token: str):
     with get_database_connection() as connection:
         connection.execute(
             """
@@ -695,9 +700,9 @@ def _mark_connection_needs_reconnect(organization_id: int):
                 access_token_expires_at = NULL,
                 status = 'needs_reconnect',
                 updated_at = CURRENT_TIMESTAMP
-            WHERE organization_id = ?
+            WHERE organization_id = ? AND realm_id = ? AND refresh_token = ?
             """,
-            (organization_id,),
+            (organization_id, realm_id, refresh_token),
         )
 
 
@@ -708,7 +713,11 @@ async def _fetch_report(
     report_name: str,
     params: dict[str, str],
 ) -> dict[str, Any]:
-    for attempt in range(MAX_REPORT_RETRIES + 1):
+    from ..refresh_limits import RefreshBudget, RefreshLimits, current_budget
+    budget = current_budget() or RefreshBudget(RefreshLimits.from_env())
+    retries = budget.limits.max_retries
+    for attempt in range(retries + 1):
+        budget.remaining()
         response = await client.get(
             f"{config['base_url']}/v3/company/{config['realm_id']}/reports/{report_name}",
             headers={
@@ -721,13 +730,21 @@ async def _fetch_report(
             },
         )
 
-        if response.status_code != 429 or attempt >= MAX_REPORT_RETRIES:
+        if response.status_code != 429 or attempt >= retries:
             response.raise_for_status()
             return response.json()
 
         retry_after = response.headers.get("Retry-After")
-        delay = float(retry_after) if retry_after else 1.5 * (attempt + 1)
-        await asyncio.sleep(delay)
+        try:
+            delay = float(retry_after) if retry_after else 1.5 * (attempt + 1)
+        except ValueError:
+            from email.utils import parsedate_to_datetime
+            try:
+                delay = max(0, (parsedate_to_datetime(retry_after)-_utc_now()).total_seconds())
+            except (ValueError, TypeError, OverflowError):
+                from ..refresh_limits import RefreshLimitExceeded
+                raise RefreshLimitExceeded('invalid_retry_after') from None
+        await asyncio.sleep(budget.retry_delay(delay))
 
     raise RuntimeError("Unable to fetch QuickBooks report")
 
@@ -815,6 +832,9 @@ async def _gather_reports(
 async def get_company_financials(user: dict[str, Any] | None = None, force_refresh: bool = False) -> dict[str, Any]:
     organization_id = get_user_organization_id(user)
     organization_cache = _cache["financials_by_organization"].get(organization_id) or {}
+    saved = saved_report_or_none(organization_cache.get("data"), manual=force_refresh)
+    if saved is not None:
+        return saved
     loaded_at = organization_cache.get("loaded_at")
     if (
         not force_refresh

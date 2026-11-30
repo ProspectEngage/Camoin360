@@ -2,6 +2,7 @@
 import asyncio
 import logging
 
+from ..background_processing import background_config
 from .cache import AsyncStaleCache
 from .maintenance_dynamics import MaintenanceDynamicsClient, TOTAL_SOURCE
 from .maintenance_observations import MaintenanceConfig, _db, _save_total, _total_snapshot, utc_now
@@ -17,6 +18,8 @@ async def missing_total_snapshot():
     Existing snapshots, including stale valid snapshots, never need this fallback.
     A short memory cache also preserves successful lookups if persistence fails.
     """
+    if not background_config().auto_cache_refresh:
+        return {"snapshot": None, "persisted": False}
     async def load():
         try:
             snapshot = await asyncio.to_thread(_db, _total_snapshot)

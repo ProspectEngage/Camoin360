@@ -1,3 +1,4 @@
+import { useBackgroundProcessing } from "../backgroundProcessing";
 import React, { useCallback, useEffect, useState } from "react";
 import axios from "axios";
 import {
@@ -146,6 +147,7 @@ function getStatusColor(status) {
 }
 
 export default function MetricsDashboard() {
+  const { frontend_polling_enabled: pollingEnabled } = useBackgroundProcessing();
   const [metrics, setMetrics] = useState({
     weekly_limit: 2000,
     remaining_credits: 2000,
@@ -299,13 +301,13 @@ export default function MetricsDashboard() {
     };
 
     fetchMetrics(true);
-    const intervalId = setInterval(() => fetchMetrics(false, true), 60000);
+    const intervalId = pollingEnabled ? setInterval(() => fetchMetrics(false, true), 60000) : null;
 
     return () => {
       isMounted = false;
       clearInterval(intervalId);
     };
-  }, [loadMetrics]);
+  }, [loadMetrics, pollingEnabled]);
 
   useEffect(() => {
     const maxAuditPage = Math.max(0, Math.ceil(auditHistory.length / auditRowsPerPage) - 1);

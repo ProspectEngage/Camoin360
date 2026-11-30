@@ -2,6 +2,7 @@
 
 import httpx
 
+from ..background_processing import saved_report_or_none
 from .auth import get_access_token
 from .dynamics import API_URL, get_formatted_value, get_lookup_display_value
 
@@ -50,7 +51,14 @@ def _survey_row(record):
     }
 
 
-async def get_completed_surveys():
+_saved_survey_report = None
+
+
+async def get_completed_surveys(*, force_refresh=False):
+    global _saved_survey_report
+    saved = saved_report_or_none(_saved_survey_report, manual=force_refresh)
+    if saved is not None:
+        return saved
     if not API_URL:
         raise RuntimeError("DYNAMICS_API_URL is not configured")
 
@@ -91,4 +99,5 @@ async def get_completed_surveys():
             url = payload.get("@odata.nextLink")
 
     rows.sort(key=lambda row: row["survey_date"], reverse=True)
-    return {"total": len(rows), "rows": rows}
+    _saved_survey_report = {"total": len(rows), "rows": rows}
+    return _saved_survey_report

@@ -15,6 +15,8 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parents[3] / ".env")
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
+from ..background_processing import background_config, maintenance_cadence
+from ..refresh_limits import RefreshLimits, RefreshBudget, execution_budget, bounded_http
 from ..database import initialize_database
 from ..services import maintenance_observations as observations
 from ..services.maintenance_home import read_home_refresh_version
@@ -41,16 +43,14 @@ class WorkerConfig:
     def from_env(cls):
         try:
             return cls(interval_seconds=int(os.getenv("MAINTENANCE_REFRESH_INTERVAL_SECONDS", "60")),
-                       reconcile_seconds=int(os.getenv("MAINTENANCE_RECONCILE_SECONDS", "21600")),
-                       data_health_seconds=int(os.getenv("MAINTENANCE_DATA_HEALTH_SECONDS", "1800")))
+                       reconcile_seconds=maintenance_cadence("reconcile_seconds"),
+                       data_health_seconds=maintenance_cadence("data_health_seconds"))
         except (ValueError, TypeError):
             raise ValueError("Invalid maintenance worker configuration") from None
 
 
 def validate_cadences(config):
-    # Step 2's general-purpose/manual settings permit small test cadences; production does not.
-    if config.discovery_seconds < 60 or config.today_seconds < 120 or config.total_seconds < 1800:
-        raise ValueError("Unsafe maintenance worker refresh cadence")
+    observations.validate_worker_cadences(config)
 
 
 def read_due_plan(now, config, worker_config):
@@ -78,7 +78,9 @@ def read_due_plan(now, config, worker_config):
     return observations._db(read)
 
 
-async def run_cycle(*, now=None, config=None, worker_config=None, stop=None):
+async def run_cycle(*, now=None, config=None, worker_config=None, stop=None, manual=False):
+    if not manual and not background_config().enabled:
+        return {"status": "disabled", "tasks": {}}
     now = now or observations.utc_now()
     config = config or observations.MaintenanceConfig.from_env()
     worker_config = worker_config or WorkerConfig.from_env()
@@ -105,16 +107,19 @@ async def run_cycle(*, now=None, config=None, worker_config=None, stop=None):
                 if not plan[task]:
                     continue
                 try:
-                    if task == "discovery":
-                        result = await observations.refresh_account_discovery(now=now, config=config)
-                    elif task == "total":
-                        result = await observations.refresh_total_account_count(now=now, config=config)
-                    elif task == "data_health":
-                        result = await data_health.refresh_data_health(now=now, cadence_seconds=worker_config.data_health_seconds)
-                    else:
-                        result = await observations.refresh_account_creation_counts(now=now, config=config, days=14,
+                    async def perform():
+                        if task == "discovery":
+                            return await observations.refresh_account_discovery(now=now, config=config)
+                        if task == "total":
+                            return await observations.refresh_total_account_count(now=now, config=config)
+                        if task == "data_health":
+                            return await data_health.refresh_data_health(now=now, cadence_seconds=worker_config.data_health_seconds)
+                        return await observations.refresh_account_creation_counts(now=now, config=config, days=14,
                             reconcile_days=RECONCILE_DAYS,
                             reconcile_before=now - timedelta(seconds=worker_config.reconcile_seconds))
+                    limits = RefreshLimits.from_env()
+                    with execution_budget(RefreshBudget(limits)), bounded_http():
+                        result = await asyncio.wait_for(perform(), timeout=limits.total_timeout_seconds)
                     # Allowlisted log fields only: no returned error text, Account names or cursor.
                     status = result.get("status")
                     status = status if status in {"idle", "busy", "incomplete", "error"} else "error"
@@ -189,7 +194,13 @@ async def _initialize():
     return {"status": "idle"}
 
 
-async def run_worker(*, once=False, stop=None, config=None, worker_config=None, install_signals=True):
+async def run_worker(*, once=False, stop=None, config=None, worker_config=None, install_signals=True, manual=False):
+    processing = background_config()
+    if manual and not once:
+        raise ValueError("Manual maintenance requires --once")
+    if not manual and not processing.enabled:
+        logger.info("event=maintenance_worker_disabled")
+        return 0
     config = config or observations.MaintenanceConfig.from_env()
     worker_config = worker_config or WorkerConfig.from_env()
     validate_cadences(config)
@@ -210,7 +221,7 @@ async def run_worker(*, once=False, stop=None, config=None, worker_config=None, 
                     await _until_stop(_initialize(), stop)
                     initialized = not stop.is_set()
                 if initialized and not stop.is_set():
-                    result = await _until_stop(run_cycle(config=config, worker_config=worker_config, stop=stop), stop)
+                    result = await _until_stop(run_cycle(config=config, worker_config=worker_config, stop=stop, manual=manual), stop)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -234,7 +245,10 @@ async def run_worker(*, once=False, stop=None, config=None, worker_config=None, 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Refresh Sophie Home observations and counts; no enrichment.")
     parser.add_argument("--once", action="store_true", help="Run one bounded due cycle and exit (nonzero if incomplete/failed).")
+    parser.add_argument("--manual", action="store_true", help="Explicit operator action; requires --once and permits a bounded run when unattended work is disabled.")
     args = parser.parse_args(argv)
+    if args.manual and not args.once:
+        parser.error("--manual requires --once")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     # httpx INFO includes request URLs (FetchXML/cookies); keep transport logs out of operations.
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -246,7 +260,7 @@ def main(argv=None):
     except (ValueError, TypeError):
         logger.error("event=maintenance_configuration_invalid")
         return 2
-    return asyncio.run(run_worker(once=args.once, config=config, worker_config=worker_config))
+    return asyncio.run(run_worker(once=args.once, manual=args.manual, config=config, worker_config=worker_config))
 
 
 if __name__ == "__main__":

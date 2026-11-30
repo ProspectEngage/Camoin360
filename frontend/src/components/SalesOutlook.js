@@ -1,6 +1,7 @@
+import { getReport } from "../reportRequests";
+import { Button } from "@mui/material";
 import { filterReportingRows } from "../reportingPeriod";
 import { useEffect, useMemo, useRef, useState } from "react";
-import axios from "axios";
 import { Alert, Box, CircularProgress, Paper, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField, Typography } from "@mui/material";
 import {
   Bar,
@@ -69,21 +70,26 @@ function ChartCard({ children, description, title }) {
 export default function SalesOutlook({ filters } = {}) {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshButton = <Button sx={{ gridColumn: "1 / -1", justifySelf: "end" }} disabled={refreshing} onClick={() => setRefreshVersion((value) => value + 1)}>Refresh</Button>;
   const [projectSearch, setProjectSearch] = useState("");
   const scrollRef = useRef(null);
 
   useEffect(() => {
     let active = true;
-    axios.get(API_URL, { headers: getAuthHeaders() })
+    setError("");
+    setRefreshing(true);
+    getReport(API_URL, { headers: getAuthHeaders(), params: refreshVersion ? { refresh: true } : undefined })
       .then((response) => {
         if (active) setData(response.data);
       })
       .catch((fetchError) => {
         if (!active || handleUnauthorized(fetchError)) return;
         setError(getApiErrorMessage(fetchError, "Unable to load sales outlook."));
-      });
+      }).finally(() => { if (active) setRefreshing(false); });
     return () => { active = false; };
-  }, []);
+  }, [refreshVersion]);
 
   const monthlyData = useMemo(() => filterReportingRows(data?.monthly_projects, filters), [data, filters]);
   const filteredProjectDetails = useMemo(() => {
@@ -95,11 +101,13 @@ export default function SalesOutlook({ filters } = {}) {
     );
   }, [data, projectSearch, filters]);
 
-  if (error) return <Alert severity="error">{error}</Alert>;
+  if (error && !data) return <>{refreshButton}<Alert severity="error">{error}</Alert></>;
   if (!data) return <Box sx={{ display: "grid", minHeight: 320, placeItems: "center" }}><CircularProgress /></Box>;
 
   return (
     <Box sx={{ display: "grid", gap: 3, gridTemplateColumns: { xs: "minmax(0, 1fr)", lg: "repeat(2, minmax(0, 1fr))" } }}>
+      {refreshButton}
+      {error && <Alert severity="error" sx={{ gridColumn: "1 / -1" }}>{error}</Alert>}
       <ChartCard
         title="$ of all contracts signed"
         description="Annual Fee for Camoin totals by contract date, starting in 2020."

@@ -1,3 +1,4 @@
+from ..services.report_refresh import managed_report
 import asyncio
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -10,6 +11,7 @@ router = APIRouter()
 
 
 @router.get("/economic-indicators")
+@managed_report("economic")
 async def fetch_economic_indicators(
     refresh: bool = Query(False),
     _user=Depends(require_user),
@@ -21,6 +23,8 @@ async def fetch_economic_indicators(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"Unable to load live economic indicators: {exc}",
         ) from exc
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

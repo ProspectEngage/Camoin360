@@ -1,6 +1,7 @@
+import { getReport } from "../reportRequests";
+import { Button } from "@mui/material";
 import { filterReportingRows } from "../reportingPeriod";
 import { useEffect, useMemo, useState } from "react";
-import axios from "axios";
 import { Alert, Box, CircularProgress, Paper, Typography } from "@mui/material";
 import { Bar, BarChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 
@@ -56,19 +57,26 @@ function MonthlyBar({ color, data, dataKey, name, valueFormatter = (value) => Nu
 export default function SalesOutlookRfp({ filters } = {}) {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshButton = <Button sx={{ gridColumn: "1 / -1", justifySelf: "end" }} disabled={refreshing} onClick={() => setRefreshVersion((value) => value + 1)}>Refresh</Button>;
   useEffect(() => {
     let active = true;
-    axios.get(API_URL, { headers: getAuthHeaders() }).then((response) => { if (active) setData(response.data); }).catch((requestError) => {
+    setError("");
+    setRefreshing(true);
+    getReport(API_URL, { headers: getAuthHeaders(), params: refreshVersion ? { refresh: true } : undefined }).then((response) => { if (active) setData(response.data); }).catch((requestError) => {
       if (active && !handleUnauthorized(requestError)) setError(getApiErrorMessage(requestError, "Unable to load RFP sales outlook from Dynamics."));
-    });
+    }).finally(() => { if (active) setRefreshing(false); });
     return () => { active = false; };
-  }, []);
+  }, [refreshVersion]);
   const monthly = useMemo(() => filterReportingRows(data?.monthly_contracts, filters), [data, filters]);
   const annualProposals = useMemo(() => addLinearTrend(filterReportingRows(data?.annual_proposals, filters)), [data, filters]);
-  if (error) return <Alert severity="error">{error}</Alert>;
+  if (error && !data) return <>{refreshButton}<Alert severity="error">{error}</Alert></>;
   if (!data) return <Box sx={{ display: "grid", minHeight: 320, placeItems: "center" }}><CircularProgress /></Box>;
 
   return <Box sx={{ display: "grid", gap: 3, gridTemplateColumns: { xs: "minmax(0, 1fr)", lg: "repeat(2, minmax(0, 1fr))" } }}>
+    {refreshButton}
+    {error && <Alert severity="error" sx={{ gridColumn: "1 / -1" }}>{error}</Alert>}
     <ChartCard title="$ amount of proposals submitted (month)" description="Annual sum of Fee for Camoin for proposals submitted since 2016. The dotted line shows the overall trend.">
       <Box sx={{ height: 340 }}><ResponsiveContainer height="100%" width="100%"><LineChart data={annualProposals} margin={{ top: 12, right: 24, bottom: 8, left: 14 }}>
         <CartesianGrid stroke="#eef2f7" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="year" tick={{ fontSize: 12 }} /><YAxis tick={{ fontSize: 11 }} tickFormatter={formatCurrency} width={78} />

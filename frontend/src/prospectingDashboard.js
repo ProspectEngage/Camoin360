@@ -1,3 +1,4 @@
+import { useBackgroundProcessing } from "./backgroundProcessing";
 import { useState } from "react";
 import {
   Box,
@@ -64,6 +65,7 @@ function NavIcon({ name }) {
 }
 
 export default function ProspectingDashboard({ onLogout }) {
+  const { frontend_polling_enabled: pollingEnabled, auto_cache_refresh_enabled: autoRefreshEnabled } = useBackgroundProcessing();
   const [activeTab, setActiveTab] = useState("marketing");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const sidebarResize = useResizableSidebar("prospecting");
@@ -71,6 +73,7 @@ export default function ProspectingDashboard({ onLogout }) {
   const currentTab = tabs[activeTab];
 
   function prefetchTab(tabKey) {
+    if (!pollingEnabled || autoRefreshEnabled === false) return;
     const url = prefetchUrls[tabKey];
     if (url) {
       prefetch(url, {

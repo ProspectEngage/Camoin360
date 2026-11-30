@@ -5,6 +5,8 @@ import hashlib
 import os
 from datetime import timedelta
 
+from ..background_processing import maintenance_cadence
+
 from .maintenance_data_health import read_snapshot as read_health_snapshot, home_data_health
 
 from .maintenance_observations import (
@@ -173,10 +175,7 @@ def read_home(*, days=14, view="recent", limit=25, cursor=None, now=None):
                  COUNT(*) AS observed FROM accounts""", params).fetchone()
         return [dict(row) for row in rows], dict(counts), read_health_snapshot(connection)
     rows, counts, health_snapshot = _db(read)
-    try:
-        health_cadence = max(900, min(86400, int(os.getenv("MAINTENANCE_DATA_HEALTH_SECONDS", "1800"))))
-    except ValueError:
-        health_cadence = 1800
+    health_cadence = maintenance_cadence("data_health_seconds")
     health = home_data_health(health_snapshot, snapshots["sync"].get("data_health", {}), now, health_cadence)
     known = counts["terminal"]
     warnings = []

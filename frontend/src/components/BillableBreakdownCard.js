@@ -1,8 +1,9 @@
+import { getReport } from "../reportRequests";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import axios from "axios";
 import {
   Alert,
   Box,
+  Button,
   CircularProgress,
   FormControl,
   InputLabel,
@@ -107,19 +108,19 @@ export default function BillableBreakdownCard() {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState("");
 
-  const fetchMetrics = useCallback(async () => {
+  const fetchMetrics = useCallback(async ({ refresh = false } = {}) => {
     if (!isMountedRef.current) return;
 
     setIsLoading(true);
     setError("");
 
     try {
-      const params = { year: selectedYear };
+      const params = { year: selectedYear, ...(refresh ? { refresh: true } : {}) };
       if (selectedMonth) {
         params.month = selectedMonth;
       }
 
-      const response = await axios.get(API_URL, {
+      const response = await getReport(API_URL, {
         headers: getAuthHeaders(),
         params,
       });
@@ -242,6 +243,7 @@ export default function BillableBreakdownCard() {
         </Stack>
       </Stack>
 
+      <Button onClick={() => fetchMetrics({ refresh: true })} disabled={isLoading}>Refresh</Button>
       {error ? <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert> : null}
 
       <Box

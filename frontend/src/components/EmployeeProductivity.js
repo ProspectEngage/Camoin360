@@ -1,6 +1,7 @@
+import { getReport } from "../reportRequests";
+import { useBackgroundProcessing } from "../backgroundProcessing";
 import { reportingParams } from "../reportingPeriod";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import axios from "axios";
 import {
   Alert,
   Box,
@@ -107,6 +108,7 @@ export function buildProposalPrepRows(employees, selectedEmployee, selectedBilli
 }
 
 export default function EmployeeProductivity({ filters } = {}) {
+  const { frontend_polling_enabled: pollingEnabled } = useBackgroundProcessing();
   const isMountedRef = useRef(true);
   const activeFetchKeyRef = useRef("");
   const latestRequestIdRef = useRef(0);
@@ -163,11 +165,27 @@ export default function EmployeeProductivity({ filters } = {}) {
         params.refresh = true;
       }
 
-      const response = await axios.get(API_URL, {
+      const response = await getReport(API_URL, {
         headers: getAuthHeaders(),
         params,
-        timeout: 30000,
+        timeout: 15000,
+      }, (response) => {
+      if (!isMountedRef.current || requestId !== latestRequestIdRef.current) return;
+
+      setMetrics({
+        employees: response.data?.employees || [],
+        excluded_scope: response.data?.excluded_scope || "prospect_engage",
+        from: response.data?.from || "",
+        scope: response.data?.scope || "consulting",
+        to: response.data?.to || "",
+        utilization_employees: response.data?.utilization_employees || response.data?.employees || [],
+        proposal_prep_employees: response.data?.proposal_prep_employees || [],
+        weeks: response.data?.weeks || 12,
+        updated_at: response.data?.updated_at || "",
       });
+      setSyncStatus(response.data?.sync || null);
+      setIsLoading(false);
+    });
 
       if (!isMountedRef.current || requestId !== latestRequestIdRef.current) return;
 
@@ -207,18 +225,18 @@ export default function EmployeeProductivity({ filters } = {}) {
     isMountedRef.current = true;
     fetchMetrics();
 
-    const intervalId = setInterval(() => {
+    const intervalId = pollingEnabled ? setInterval(() => {
       fetchMetrics({ background: true });
-    }, REFRESH_INTERVAL_MS);
+    }, REFRESH_INTERVAL_MS) : null;
 
     return () => {
       isMountedRef.current = false;
       clearInterval(intervalId);
     };
-  }, [fetchMetrics]);
+  }, [fetchMetrics, pollingEnabled]);
 
   useEffect(() => {
-    if (syncStatus?.status !== "syncing") {
+    if (!pollingEnabled || syncStatus?.managed_refresh || syncStatus?.status !== "syncing") {
       return undefined;
     }
 
@@ -229,7 +247,7 @@ export default function EmployeeProductivity({ filters } = {}) {
     return () => {
       window.clearInterval(pollTimer);
     };
-  }, [fetchMetrics, syncStatus?.status]);
+  }, [fetchMetrics, syncStatus?.status, pollingEnabled]);
 
   const updatedLabel = metrics.updated_at
     ? `Updated ${new Intl.DateTimeFormat(undefined, {

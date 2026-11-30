@@ -1,3 +1,4 @@
+from ..services.report_refresh import managed_report
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from .auth import require_user
@@ -7,9 +8,12 @@ router = APIRouter(prefix="/surveys", tags=["surveys"])
 
 
 @router.get("/completed")
-async def fetch_completed_surveys(_user=Depends(require_user)):
+@managed_report("surveys")
+async def fetch_completed_surveys(refresh: bool = False, _user=Depends(require_user)):
     try:
-        return await get_completed_surveys()
+        return await get_completed_surveys(force_refresh=True) if refresh else await get_completed_surveys()
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

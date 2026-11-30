@@ -1,7 +1,8 @@
+import { getReport } from "../reportRequests";
+import { useBackgroundProcessing } from "../backgroundProcessing";
 import NewsletterSubscribers from "./NewsletterSubscribers";
 import { filterReportingRows, matchesReportingPeriod } from "../reportingPeriod";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import axios from "axios";
 import {
   Alert,
   Box,
@@ -106,6 +107,7 @@ export function MarketingOverview({ filters } = {}) {
 }
 
 export default function MarketingMetrics({ filters, showOverview = false, showServiceLines = true } = {}) {
+  const { frontend_polling_enabled: pollingEnabled } = useBackgroundProcessing();
   const isMountedRef = useRef(true);
   const [metrics, setMetrics] = useState({
     bucket_grain: "month",
@@ -138,10 +140,25 @@ export default function MarketingMetrics({ filters, showOverview = false, showSe
     setError("");
 
     try {
-      const response = await axios.get(API_URL, {
+      const response = await getReport(API_URL, {
         headers: getAuthHeaders(),
         params: { range, refresh },
+      }, (response) => {
+      if (!isMountedRef.current) return;
+
+      setMetrics({
+        bucket_grain: response.data?.bucket_grain || "month",
+        landing_pages: response.data?.landing_pages || [],
+        months: response.data?.months || [],
+        range_label: response.data?.range_label || "Since 2022",
+        target_total_visitors: response.data?.target_total_visitors || 0,
+        total_visitors: response.data?.total_visitors || 0,
+        updated_at: response.data?.updated_at || "",
+        warnings: response.data?.warnings || [],
       });
+      setSyncStatus(response.data?.sync || null);
+      setIsLoading(false);
+    });
 
       if (!isMountedRef.current) return;
 
@@ -177,10 +194,18 @@ export default function MarketingMetrics({ filters, showOverview = false, showSe
     setIsSeoRefreshing(true);
     setSeoError("");
     try {
-      const response = await axios.get(SEO_API_URL, {
+      const response = await getReport(SEO_API_URL, {
         headers: getAuthHeaders(),
         params: { range, refresh },
+      }, (response) => {
+      if (!isMountedRef.current) return;
+      setSeoMetrics({
+        months: response.data?.months || [],
+        updated_at: response.data?.updated_at || "",
       });
+      setSeoSyncStatus(response.data?.sync || null);
+      setIsSeoRefreshing(false);
+    });
       if (!isMountedRef.current) return;
       setSeoMetrics({
         months: response.data?.months || [],
@@ -204,23 +229,23 @@ export default function MarketingMetrics({ filters, showOverview = false, showSe
     fetchMetrics();
     fetchSeoMetrics();
 
-    const intervalId = setInterval(() => {
+    const intervalId = pollingEnabled ? setInterval(() => {
       fetchMetrics({ silent: true });
       fetchSeoMetrics();
-    }, REFRESH_INTERVAL_MS);
+    }, REFRESH_INTERVAL_MS) : null;
 
     return () => {
       isMountedRef.current = false;
       clearInterval(intervalId);
     };
-  }, [fetchMetrics, fetchSeoMetrics, showOverview]);
+  }, [fetchMetrics, fetchSeoMetrics, showOverview, pollingEnabled]);
 
   useEffect(() => {
     if (!showOverview) {
       return undefined;
     }
 
-    if (syncStatus?.status !== "syncing") {
+    if (!pollingEnabled || syncStatus?.managed_refresh || syncStatus?.status !== "syncing") {
       return undefined;
     }
 
@@ -231,13 +256,13 @@ export default function MarketingMetrics({ filters, showOverview = false, showSe
     return () => {
       window.clearTimeout(pollTimer);
     };
-  }, [fetchMetrics, showOverview, syncStatus]);
+  }, [fetchMetrics, showOverview, syncStatus, pollingEnabled]);
 
   useEffect(() => {
-    if (!showOverview || seoSyncStatus?.status !== "syncing") return undefined;
+    if (!pollingEnabled || seoSyncStatus?.managed_refresh || !showOverview || seoSyncStatus?.status !== "syncing") return undefined;
     const pollTimer = window.setTimeout(() => fetchSeoMetrics(), 5000);
     return () => window.clearTimeout(pollTimer);
-  }, [fetchSeoMetrics, seoSyncStatus, showOverview]);
+  }, [fetchSeoMetrics, seoSyncStatus, showOverview, pollingEnabled]);
 
   const [serviceLineMetrics, setServiceLineMetrics] = useState({ service_lines: [], updated_at: "" });
   const [isServiceLineLoading, setIsServiceLineLoading] = useState(showServiceLines);
@@ -259,10 +284,19 @@ export default function MarketingMetrics({ filters, showOverview = false, showSe
     setServiceLineError("");
 
     try {
-      const response = await axios.get(SERVICE_LINE_API_URL, {
+      const response = await getReport(SERVICE_LINE_API_URL, {
         headers: getAuthHeaders(),
         params: { refresh },
+      }, (response) => {
+      if (!isMountedRef.current) return;
+
+      setServiceLineMetrics({
+        service_lines: response.data?.service_lines || [],
+        updated_at: response.data?.updated_at || "",
       });
+      setServiceLineSyncStatus(response.data?.sync || null);
+      setIsServiceLineLoading(false);
+    });
 
       if (!isMountedRef.current) return;
 
@@ -295,22 +329,22 @@ export default function MarketingMetrics({ filters, showOverview = false, showSe
     isMountedRef.current = true;
     fetchServiceLineMetrics();
 
-    const intervalId = setInterval(() => {
+    const intervalId = pollingEnabled ? setInterval(() => {
       fetchServiceLineMetrics({ silent: true });
-    }, REFRESH_INTERVAL_MS);
+    }, REFRESH_INTERVAL_MS) : null;
 
     return () => {
       isMountedRef.current = false;
       clearInterval(intervalId);
     };
-  }, [fetchServiceLineMetrics, showServiceLines]);
+  }, [fetchServiceLineMetrics, showServiceLines, pollingEnabled]);
 
   useEffect(() => {
     if (!showServiceLines) {
       return undefined;
     }
 
-    if (serviceLineSyncStatus?.status !== "syncing") {
+    if (!pollingEnabled || serviceLineSyncStatus?.managed_refresh || serviceLineSyncStatus?.status !== "syncing") {
       return undefined;
     }
 
@@ -321,7 +355,7 @@ export default function MarketingMetrics({ filters, showOverview = false, showSe
     return () => {
       window.clearTimeout(pollTimer);
     };
-  }, [fetchServiceLineMetrics, serviceLineSyncStatus, showServiceLines]);
+  }, [fetchServiceLineMetrics, serviceLineSyncStatus, showServiceLines, pollingEnabled]);
 
   const availableYears = useMemo(() => {
     const years = new Set();

@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+from ..background_processing import maintenance_cadence
+from ..refresh_limits import current_budget, RefreshBudget, execution_budget
 from ..database import get_database_connection
 from .maintenance_dynamics import (
     BudgetExceeded, MaintenanceDynamicsClient, MaintenanceQueryError, RequestBudget,
@@ -56,10 +58,20 @@ class MaintenanceConfig:
     @classmethod
     def from_env(cls):
         try:
-            return cls(**{name: int(os.environ[f"MAINTENANCE_{name.upper()}"])
-                          for name in cls.__dataclass_fields__ if f"MAINTENANCE_{name.upper()}" in os.environ})
+            values = {name: maintenance_cadence(name) for name in ("discovery_seconds", "today_seconds", "total_seconds")}
+            values.update({name: int(os.environ[f"MAINTENANCE_{name.upper()}"])
+                           for name in cls.__dataclass_fields__ if f"MAINTENANCE_{name.upper()}" in os.environ})
+            config = cls(**values)
+            validate_worker_cadences(config)
+            return config
         except (TypeError, ValueError):
             raise ValueError("Invalid maintenance refresh configuration") from None
+
+
+def validate_worker_cadences(config):
+    """Environment-loaded schedules share worker safety bounds; explicit fixture configs may be smaller."""
+    if config.discovery_seconds < 60 or config.today_seconds < 120 or config.total_seconds < 1800:
+        raise ValueError("Unsafe maintenance worker refresh cadence")
 
 
 def utc_now():
@@ -99,7 +111,21 @@ def _db(action, *args):
 
 async def _run_db(action, *args):
     try:
-        return await asyncio.to_thread(_db, action, *args)
+        parent=current_budget()
+        local=RefreshBudget(parent.limits,deadline=parent.deadline,owner=parent.owner) if parent else None
+        async def run():
+            if local:
+                with execution_budget(local):
+                    return await asyncio.to_thread(_db,action,*args)
+            return await asyncio.to_thread(_db,action,*args)
+        task=asyncio.create_task(run())
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if local: local.cancelled=True
+            try: await asyncio.shield(task)
+            except Exception: pass
+            raise
     except MaintenanceQueryError:
         raise
     except Exception:
@@ -165,7 +191,16 @@ async def _failure(key, now, exc, requests, rows=0):
     code = _safe_error(exc)
     try:
         status = "incomplete" if isinstance(exc, BudgetExceeded) else "error"
-        state = await _run_db(_finish, key, now, status, requests, rows, code)
+        parent = current_budget()
+        if parent and parent.owner is None:
+            # The standalone worker still holds its component advisory lock.
+            # Permit only bounded failure metadata cleanup after cancellation;
+            # never extend a report owner's data publication deadline.
+            import time as monotonic_time
+            with execution_budget(RefreshBudget(parent.limits, deadline=monotonic_time.monotonic()+3)):
+                state = await asyncio.wait_for(_run_db(_finish, key, now, status, requests, rows, code), timeout=3)
+        else:
+            state = await _run_db(_finish, key, now, status, requests, rows, code)
     except Exception:
         logger.warning("Maintenance %s refresh persistence unavailable; snapshots preserved", key)
         return {"status": "error", "error": "database_unavailable", "coverage_complete": False}

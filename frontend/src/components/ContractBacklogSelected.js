@@ -1,6 +1,7 @@
+import { getReport } from "../reportRequests";
+import { Button } from "@mui/material";
 import { filterReportingRows } from "../reportingPeriod";
 import { useEffect, useState } from "react";
-import axios from "axios";
 import { Alert, Box, CircularProgress, Paper, Typography } from "@mui/material";
 import {
   CartesianGrid,
@@ -33,24 +34,31 @@ const formatMonth = (monthKey) => {
 export default function ContractBacklogSelected({ filters } = {}) {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshButton = <Button sx={{ gridColumn: "1 / -1", justifySelf: "end" }} disabled={refreshing} onClick={() => setRefreshVersion((value) => value + 1)}>Refresh</Button>;
 
   useEffect(() => {
     let active = true;
-    axios.get(`${API_BASE_URL}/management/contract-backlog`, { headers: getAuthHeaders() })
+    setError("");
+    setRefreshing(true);
+    getReport(`${API_BASE_URL}/management/contract-backlog`, { headers: getAuthHeaders(), params: refreshVersion ? { refresh: true } : undefined })
       .then((response) => { if (active) setData(response.data); })
       .catch((requestError) => {
         if (active && !handleUnauthorized(requestError)) {
           setError(getApiErrorMessage(requestError, "Unable to load contract backlog from Dynamics."));
         }
-      });
+      }).finally(() => { if (active) setRefreshing(false); });
     return () => { active = false; };
-  }, []);
+  }, [refreshVersion]);
 
-  if (error) return <Alert severity="error">{error}</Alert>;
+  if (error && !data) return <>{refreshButton}<Alert severity="error">{error}</Alert></>;
   if (!data) return <Box sx={{ display: "grid", minHeight: 320, placeItems: "center" }}><CircularProgress /></Box>;
 
   return (
     <Paper elevation={0} sx={{ border: "1px solid", borderColor: "divider", borderRadius: 2, p: { xs: 2, md: 2.5 } }}>
+      {refreshButton}
+      {error && <Alert severity="error">{error}</Alert>}
       <Typography fontWeight={800}>Total Contract Backlog &amp; Total Monthly Revenue</Typography>
       <Typography color="text.secondary" sx={{ mb: 2 }} variant="body2">
         Monthly sums from Dynamics projects, grouped by Contract Date.

@@ -10,6 +10,7 @@ import {
   onUnauthorized,
   savePreferredDashboardView,
 } from "./auth";
+import { BackgroundProcessingProvider } from "./backgroundProcessing";
 import AdminDashboard from "./adminDashboard";
 import LandingPage from "./landingPage";
 import LegalPage from "./legalPages";
@@ -64,7 +65,7 @@ export default function App() {
 
   if (isLoggedIn) {
     if (window.location.pathname === "/settings/integrations/quickbooks") {
-      return <QuickBooksSettings onLogout={handleLogout} />;
+      return <BackgroundProcessingProvider><QuickBooksSettings onLogout={handleLogout} /></BackgroundProcessingProvider>;
     }
 
     const allowedDashboardViews = getAllowedDashboardViews(currentUser);
@@ -77,22 +78,22 @@ export default function App() {
       : getDefaultDashboardView(currentUser);
 
     if (resolvedDashboardView === "admin") {
-      return <AdminDashboard onLogout={handleLogout} />;
+      return <BackgroundProcessingProvider><AdminDashboard onLogout={handleLogout} /></BackgroundProcessingProvider>;
     }
 
     if (resolvedDashboardView === "management") {
-      return <ManagementDashboard onLogout={handleLogout} />;
+      return <BackgroundProcessingProvider><ManagementDashboard onLogout={handleLogout} /></BackgroundProcessingProvider>;
     }
 
     if (resolvedDashboardView === "prospecting") {
-      return <ProspectingDashboard onLogout={handleLogout} />;
+      return <BackgroundProcessingProvider><ProspectingDashboard onLogout={handleLogout} /></BackgroundProcessingProvider>;
     }
 
     if (resolvedDashboardView === "consulting") {
-      return <ConsultingDashboard onLogout={handleLogout} />;
+      return <BackgroundProcessingProvider><ConsultingDashboard onLogout={handleLogout} /></BackgroundProcessingProvider>;
     }
 
-    return <LandingPage onLogout={handleLogout} />;
+    return <BackgroundProcessingProvider><LandingPage onLogout={handleLogout} /></BackgroundProcessingProvider>;
   }
 
   return <Login onLogin={handleLogin} />;

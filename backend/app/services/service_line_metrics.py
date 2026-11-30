@@ -86,7 +86,8 @@ def _run_ga4_report():
         date_ranges=[DateRange(start_date=SERVICE_LINE_METRICS_START_DATE, end_date="today")],
         limit=100000,
     )
-    return client.run_report(request)
+    from ..refresh_limits import sdk_request_options
+    return client.run_report(request, **sdk_request_options())
 
 
 def _normalize_traffic_source(source: str) -> str:
