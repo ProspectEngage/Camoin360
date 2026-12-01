@@ -145,20 +145,50 @@ export default function EnrichmentWorkspace() {
   const [runError, setRunError] = useState("");
   const [result, setResult] = useState(null);
   const requestVersion = useRef(0);
+  const loadMoreTarget = useRef(null);
+  const fetching = useRef(false);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
   useEffect(() => {
     if (!query) return undefined;
     const version = ++requestVersion.current;
-    setLoading(true); setError(""); setSelected([]); setRows([]); setHasMore(false);
+    fetching.current = true;
+    setLoading(true); setError("");
+    if (query.page === 0) {
+      setSelected([]); setRows([]); setHasMore(false);
+      if (loadMoreTarget.current) loadMoreTarget.current.parentElement.scrollTop = 0;
+    }
     const { force, ...params } = query;
     getCached(SEARCH_URL, { headers: getAuthHeaders(), params, ttl: 60000, timeout: 300000, force: Boolean(force) })
-      .then(({ data }) => { if (version === requestVersion.current) { setRows(data.data || []); setHasMore(Boolean(data.has_more)); } })
-      .catch((err) => { if (version === requestVersion.current && !handleUnauthorized(err)) setError("Unable to search Accounts. Try again or narrow your filters."); })
-      .finally(() => { if (version === requestVersion.current) setLoading(false); });
+      .then(({ data }) => { if (version === requestVersion.current) {
+        const accounts = data.data || [];
+        setRows((previous) => {
+          if (query.page === 0) return accounts;
+          const ids = new Set(previous.map((row) => row.accountid).filter(Boolean));
+          return [...previous, ...accounts.filter((row) => {
+            if (!row.accountid) return true;
+            if (ids.has(row.accountid)) return false;
+            ids.add(row.accountid); return true;
+          })];
+        });
+        setHasMore(Boolean(data.has_more) && accounts.length > 0);
+      } })
+      .catch((err) => { if (version === requestVersion.current && !handleUnauthorized(err)) setError(query.page === 0 ? "Unable to search Accounts. Try again or narrow your filters." : "Unable to load more Accounts. Try again."); })
+      .finally(() => { if (version === requestVersion.current) { fetching.current = false; setLoading(false); } });
     return () => { requestVersion.current += 1; };
   }, [query]);
+
+  useEffect(() => {
+    if (!query || !hasMore || loading || running || error || query.page >= 199 || !loadMoreTarget.current) return undefined;
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting) || fetching.current) return;
+      fetching.current = true;
+      setQuery((previous) => ({ ...previous, page: previous.page + 1, force: false }));
+    }, { root: loadMoreTarget.current.parentElement, rootMargin: "0px 0px 200px 0px" });
+    observer.observe(loadMoreTarget.current);
+    return () => observer.disconnect();
+  }, [query, hasMore, loading, running, error]);
 
   function search(event) {
     event.preventDefault();
@@ -183,7 +213,7 @@ export default function EnrichmentWorkspace() {
       if (!mounted.current) return;
       setResult(data); setConfirm(false); setFields([]);
       invalidateApiCache(SEARCH_URL);
-      setQuery((previous) => ({ ...previous, force: true }));
+      setQuery((previous) => ({ ...previous, page: 0, force: true }));
     } catch (err) {
       if (mounted.current && !handleUnauthorized(err)) setRunError("Unable to complete enrichment. Review the Accounts before retrying.");
     } finally { if (mounted.current) setRunning(false); }
@@ -253,12 +283,12 @@ export default function EnrichmentWorkspace() {
         </Box>
       </Box>}
       {error && <Alert severity="error" sx={{ mt: 2 }} action={<Button onClick={() => setQuery((previous) => ({ ...previous, force: true }))}>Retry</Button>}>{error}</Alert>}
-      <TableContainer component={Box} tabIndex={0} role="region" aria-label="Accounts to Enrich table" sx={{ mt: 2, overflowX: "auto" }}>
-        <Table aria-label="Accounts to Enrich" sx={{ minWidth: 720 }}><TableHead><TableRow>
-          <TableCell padding="checkbox"><Checkbox size="small" inputProps={{ "aria-label": "Select Accounts on this page" }} checked={allSelected} indeterminate={selected.length > 0 && !allSelected} disabled={running || !eligibleIds.length} onChange={() => setSelected(allSelected ? [] : eligibleIds)} /></TableCell>
+      <TableContainer component={Box} tabIndex={0} role="region" aria-label="Accounts to Enrich table" aria-busy={loading} sx={{ mt: 2, maxHeight: 600, overflow: "auto" }}>
+        <Table stickyHeader aria-label="Accounts to Enrich" sx={{ minWidth: 720 }}><TableHead><TableRow>
+          <TableCell padding="checkbox"><Checkbox size="small" inputProps={{ "aria-label": "Select all loaded Accounts" }} checked={allSelected} indeterminate={selected.length > 0 && !allSelected} disabled={running || !eligibleIds.length} onChange={() => setSelected(allSelected ? [] : eligibleIds)} /></TableCell>
           {["Account", "Location", "Missing Information", "Completeness", "Health Score", "Details"].map((label) => <TableCell key={label}>{label}</TableCell>)}
         </TableRow></TableHead><TableBody>
-          {loading ? Array.from({ length: 4 }, (_, index) => <TableRow key={index}>{Array.from({ length: 7 }, (_, cell) => <TableCell key={cell}><Skeleton aria-label="Loading Account" /></TableCell>)}</TableRow>) : rows.map((row, index) => {
+          {rows.map((row, index) => {
             const missing = enrichmentFields.filter(([key]) => blank(row[key])).map(([, label]) => label);
             return <TableRow key={row.accountid || index} hover>
               <TableCell padding="checkbox"><Checkbox size="small" inputProps={{ "aria-label": `Select ${row.name || "unnamed Account"}` }} checked={selected.includes(row.accountid)} disabled={running || !row.accountid} onChange={() => toggle(row.accountid)} /></TableCell>
@@ -270,10 +300,14 @@ export default function EnrichmentWorkspace() {
               <TableCell><Button size="small" aria-label={`Details for ${row.name || "unnamed Account"}`} onClick={() => setDetail(row)}>Details</Button></TableCell>
             </TableRow>;
           })}
+          {loading && Array.from({ length: 4 }, (_, index) => <TableRow key={`loading-${index}`}>{Array.from({ length: 7 }, (_, cell) => <TableCell key={cell}><Skeleton aria-label="Loading Account" /></TableCell>)}</TableRow>)}
           {!loading && !rows.length && <TableRow><TableCell colSpan={7} sx={{ py: 5, textAlign: "center", color: "text.secondary" }}>{query ? error ? "Account search unavailable." : "No Accounts matched your search." : "Search Dynamics to find Accounts that need enrichment."}</TableCell></TableRow>}
         </TableBody></Table>
+        <Box ref={loadMoreTarget} sx={{ height: 1 }} />
       </TableContainer>
-      {query && !loading && !error && <Stack direction="row" spacing={2} alignItems="center" justifyContent="flex-end" sx={{ mt: 2 }}><Typography variant="caption" color="text.secondary">Page {query.page + 1} · {rows.length} Accounts</Typography><Button disabled={query.page === 0 || running} onClick={() => setQuery((previous) => ({ ...previous, page: previous.page - 1, force: false }))}>Previous</Button><Button disabled={!hasMore || running || query.page >= 199} onClick={() => setQuery((previous) => ({ ...previous, page: previous.page + 1, force: false }))}>Next</Button></Stack>}
+      {query && <Typography role="status" variant="caption" color="text.secondary" component="p" sx={{ mt: 2 }}>
+        {rows.length} Accounts loaded{loading ? " · Loading Accounts…" : error ? "" : hasMore ? query.page >= 199 ? " · Search limit reached. Narrow your filters to see more Accounts." : " · Scroll for more" : rows.length ? " · All matching Accounts loaded" : ""}
+      </Typography>}
     </Paper>
 
     <Dialog open={confirm} onClose={() => { if (!running) setConfirm(false); }} fullWidth maxWidth="sm"><DialogTitle>Confirm enrichment</DialogTitle><DialogContent>

@@ -9,9 +9,19 @@ jest.mock("axios");
 jest.mock("../apiClient", () => ({ getCached: jest.fn(), invalidateApiCache: jest.fn() }));
 jest.mock("../auth", () => ({ API_BASE_URL: "http://localhost", getAuthHeaders: () => ({ Authorization: "Bearer test" }), handleUnauthorized: jest.fn(() => false) }));
 const account = (id = "a", options = {}) => ({ accountid: id, name: `Account ${id}`, address1_city: "Boston", address1_stateorprovince: "MA", address1_country: "United States", websiteurl: "https://acme.example", telephone1: "555", description: "Description", numberofemployees: 0, cr73c_naicscode: null, address1_postalcode: null, data_quality_score: 100, ...options });
-let root, container;
+let root, container, observers;
+const scrollToEnd = async () => {
+  const observer = observers[observers.length - 1];
+  expect(observer).toBeTruthy();
+  await act(async () => observer.callback([{ isIntersecting: true }]));
+};
 beforeEach(() => {
   jest.clearAllMocks();
+  observers = [];
+  window.IntersectionObserver = jest.fn((callback, options) => {
+    const observer = { callback, options, observe: jest.fn(), disconnect: jest.fn() };
+    observers.push(observer); return observer;
+  });
   handleUnauthorized.mockReturnValue(false);
   getCached.mockReset().mockResolvedValue({ data: { data: [account()], has_more: false } });
   container = document.createElement('div'); document.body.appendChild(container); root = createRoot(container);
@@ -88,12 +98,54 @@ it('confirms selection, sends canonical fields and reports partial failures indi
   expect(invalidateApiCache).toHaveBeenCalledWith('http://localhost/accounts/data-quality/search');
   expect(container.querySelector('[aria-label="Selected Account actions"]')).toBeNull();
 });
-it('resets selection across bounded pagination and resets the page on a new search', async () => {
+it('appends Accounts on scroll, preserves selection and resets on a new search', async () => {
   getCached.mockImplementation((url, options) => Promise.resolve({ data: { data: [account(options.params.page ? 'b' : 'a')], has_more: options.params.page === 0 } }));
-  await render(); await click('Search Dynamics'); await check('Select Accounts on this page'); await click('Next');
-  expect(container.textContent).toContain('Account b'); expect(container.querySelector('[aria-label="Selected Account actions"]')).toBeNull();
+  await render(); await click('Search Dynamics'); await check('Select all loaded Accounts'); await scrollToEnd();
+  expect(container.textContent).toContain('Account a');
+  expect(container.textContent).toContain('Account b');
+  expect(container.querySelector('input[aria-label="Select Account a"]').checked).toBe(true);
+  expect(container.textContent).toContain('1 Accounts selected');
+  expect(container.textContent).toContain('2 Accounts loaded · All matching Accounts loaded');
+  expect(button('Next')).toBeUndefined(); expect(button('Previous')).toBeUndefined();
   expect(getCached.mock.calls[1][1].params).toEqual(expect.objectContaining({ page: 1, page_size: 25 }));
-  await input('Search Accounts', 'New search'); await click('Search Dynamics'); expect(getCached.mock.calls[2][1].params.page).toBe(0);
+  expect(observers[0].disconnect).toHaveBeenCalled();
+  await input('Search Accounts', 'New search'); await click('Search Dynamics');
+  expect(getCached.mock.calls[2][1].params.page).toBe(0);
+  expect(container.textContent).not.toContain('Account b');
+  expect(container.querySelector('[aria-label="Selected Account actions"]')).toBeNull();
+});
+it('keeps loaded Accounts during loading, prevents duplicate requests and retries the failed batch', async () => {
+  getCached.mockResolvedValueOnce({ data: { data: [account('a')], has_more: true } });
+  let reject;
+  getCached.mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }));
+  await render(); await click('Search Dynamics'); await check('Select Account a');
+  const observer = observers[0];
+  await act(async () => {
+    observer.callback([{ isIntersecting: true }]);
+    observer.callback([{ isIntersecting: true }]);
+  });
+  expect(getCached).toHaveBeenCalledTimes(2);
+  expect(container.textContent).toContain('Account a');
+  expect(container.querySelector('[aria-label="Loading Account"]')).toBeTruthy();
+  await act(async () => reject(new Error('SECRET')));
+  expect(container.textContent).toContain('Unable to load more Accounts.');
+  expect(container.textContent).not.toContain('SECRET');
+  getCached.mockResolvedValue({ data: { data: [account('a'), account('b')], has_more: false } });
+  await click('Retry');
+  expect(getCached.mock.calls[2][1]).toEqual(expect.objectContaining({ force: true, params: expect.objectContaining({ page: 1 }) }));
+  expect(container.querySelectorAll('input[aria-label="Select Account a"]')).toHaveLength(1);
+  expect(container.querySelector('input[aria-label="Select Account a"]').checked).toBe(true);
+  expect(container.textContent).toContain('Account b');
+});
+it('ignores a pending batch after unmount', async () => {
+  getCached.mockResolvedValueOnce({ data: { data: [account()], has_more: true } });
+  let resolve;
+  getCached.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
+  await render(); await click('Search Dynamics'); await scrollToEnd();
+  await act(async () => root.render(null));
+  await act(async () => resolve({ data: { data: [account('b')], has_more: true } }));
+  expect(container.textContent).toBe('');
+  expect(observers[0].disconnect).toHaveBeenCalled();
 });
 it('shows loading, sanitized retryable search errors and empty results', async () => {
   let reject; getCached.mockImplementation(() => new Promise((_resolve, fail) => { reject = fail; }));
@@ -111,7 +163,7 @@ it('supports compact location/sector filters', async () => {
   expect(getCached.mock.calls[0][1].params).toEqual(expect.objectContaining({ states: 'MA', cities: 'Boston', sector: 'Technology' }));
 });
 
-it('filters by Data Health classification and preserves it on pagination', async () => {
+it('filters by Data Health classification and preserves it on scroll', async () => {
   getCached.mockResolvedValue({ data: { data: [account('a', { cr73c_datahealthscore: 0 })], has_more: true } });
   await render();
   await openDropdown('Data Health');
@@ -122,7 +174,7 @@ it('filters by Data Health classification and preserves it on pagination', async
   expect(getCached.mock.calls[0][1].params).toEqual(expect.objectContaining({ data_health: 'needs_enrichment' }));
   expect(getCached.mock.calls[0][1].params).not.toHaveProperty('health_score_min');
   expect(container.textContent).toContain('0 / 100');
-  await click('Next');
+  await scrollToEnd();
   expect(getCached.mock.calls[1][1].params).toEqual(expect.objectContaining({ data_health: 'needs_enrichment', page: 1 }));
   await chooseOption('Data Health', 'All');
   await click('Search Dynamics');
